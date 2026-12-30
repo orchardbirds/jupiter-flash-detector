@@ -1,5 +1,8 @@
 # Jupiter Impact-Flash Detector (macOS / Apple Silicon)
 
+[![CI](https://github.com/orchardbirds/jupiter-flash-detector/actions/workflows/ci.yml/badge.svg)](https://github.com/orchardbirds/jupiter-flash-detector/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 A fast, native-Python planetary impact-flash detector for **`.ser`** and **`.avi`/`.mp4`** lucky-imaging videos of Jupiter. Inspired by Marc Delcroix's Windows-only **DeTeCt** software (`DeTeCt-PSWS/DeTeCt-MFC`), built to run natively on **Apple Silicon Macs** with **MLX Metal GPU acceleration**, constant-memory chunked streaming, and rolling background subtraction for multi-minute captures.
 
 ## Key Features
