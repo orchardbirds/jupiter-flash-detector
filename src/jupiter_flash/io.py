@@ -1,0 +1,285 @@
+"""Chunked streaming video readers for .ser and .avi/.mp4 planetary recordings.
+
+Allows scanning arbitrarily large multi-GB lucky-imaging captures in constant memory
+by reading fixed-size frame slices directly from disk.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterator, Optional
+
+import cv2
+import numpy as np
+from scipy.ndimage import uniform_filter
+
+from jupiter_flash.ser import (
+    BAYER_IDS,
+    COLOR_BGR,
+    SER_HEADER_SIZE,
+    SerHeader,
+    read_ser_header,
+)
+
+_TICKS_PER_SECOND = 10_000_000
+
+
+@dataclass(frozen=True)
+class VideoMetadata:
+    path: Path
+    format: str  # "ser" or "avi" (or other cv2 container)
+    width: int
+    height: int
+    num_frames: int
+    fps: float
+    pixel_depth: int
+
+
+class VideoStream:
+    """Base interface for random-access / chunked planetary video reading."""
+
+    metadata: VideoMetadata
+
+    def read_chunk(self, start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
+        """Read frames [start, end) as float32 luminance (M, H, W) and timestamps_sec (M,)."""
+        raise NotImplementedError
+
+    def sample_frames(self, count: int = 120) -> np.ndarray:
+        """Read up to `count` evenly spaced raw frames across the video."""
+        n = self.metadata.num_frames
+        if n == 0:
+            return np.empty((0, self.metadata.height, self.metadata.width), dtype=np.float32)
+        indices = np.unique(np.linspace(0, n - 1, min(count, n), dtype=int))
+        out = np.empty((len(indices), self.metadata.height, self.metadata.width), dtype=np.float32)
+        for k, idx in enumerate(indices):
+            chunk, _ = self.read_chunk(int(idx), int(idx) + 1)
+            out[k] = chunk[0]
+        return out
+
+    def iter_chunks(
+        self, chunk_frames: int = 900, overlap_frames: int = 60, max_frames: Optional[int] = None
+    ) -> Iterator[tuple[int, int, np.ndarray, np.ndarray]]:
+        """Yield overlapping (start_idx, end_idx, frames, timestamps_sec) chunks."""
+        total = self.metadata.num_frames
+        if max_frames is not None:
+            total = min(total, max_frames)
+        if total <= 0:
+            return
+
+        step = max(1, chunk_frames - overlap_frames)
+        start = 0
+        while start < total:
+            end = min(total, start + chunk_frames)
+            frames, ts = self.read_chunk(start, end)
+            yield start, end, frames, ts
+            if end >= total:
+                break
+            start += step
+
+    def close(self) -> None:
+        pass
+
+    def __enter__(self) -> "VideoStream":
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+
+class SerStream(VideoStream):
+    """Constant-memory seek-based reader for standard SER v3 files."""
+
+    def __init__(self, path: str | Path, *, default_fps: float = 30.0) -> None:
+        self.path = Path(path)
+        self.header: SerHeader = read_ser_header(self.path)
+        self._file = self.path.open("rb")
+
+        if self.header.bytes_per_sample == 1:
+            self._dtype = np.dtype("u1")
+        else:
+            self._dtype = np.dtype("<u2" if self.header.little_endian != 0 else ">u2")
+
+        file_size = self.path.stat().st_size
+        trailer_offset = SER_HEADER_SIZE + self.header.frame_count * self.header.frame_bytes
+        if file_size >= trailer_offset + self.header.frame_count * 8:
+            self._file.seek(trailer_offset)
+            raw_ticks = np.fromfile(self._file, dtype="<i8", count=self.header.frame_count)
+            if len(raw_ticks) == self.header.frame_count and raw_ticks[-1] > raw_ticks[0]:
+                self._timestamps_sec = (
+                    (raw_ticks - raw_ticks[0]).astype(np.float64) / _TICKS_PER_SECOND
+                )
+                diffs = np.diff(self._timestamps_sec)
+                pos = diffs[diffs > 0]
+                fps = float(1.0 / np.median(pos)) if len(pos) > 0 else default_fps
+            else:
+                self._timestamps_sec = (
+                    np.arange(self.header.frame_count, dtype=np.float64) / default_fps
+                )
+                fps = default_fps
+        else:
+            self._timestamps_sec = (
+                np.arange(self.header.frame_count, dtype=np.float64) / default_fps
+            )
+            fps = default_fps
+
+        self.metadata = VideoMetadata(
+            path=self.path,
+            format="ser",
+            width=self.header.width,
+            height=self.header.height,
+            num_frames=self.header.frame_count,
+            fps=fps,
+            pixel_depth=self.header.pixel_depth,
+        )
+
+    def read_chunk(self, start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
+        start = max(0, start)
+        end = min(self.header.frame_count, end)
+        count = end - start
+        if count <= 0:
+            return (
+                np.empty((0, self.header.height, self.header.width), dtype=np.float32),
+                np.empty((0,), dtype=np.float64),
+            )
+
+        offset = SER_HEADER_SIZE + start * self.header.frame_bytes
+        self._file.seek(offset)
+        samples = count * self.header.height * self.header.width * self.header.num_planes
+        raw = np.fromfile(self._file, dtype=self._dtype, count=samples)
+
+        if self.header.num_planes == 3:
+            raw = raw.reshape((count, self.header.height, self.header.width, 3)).astype(np.float32)
+            if self.header.color_id == COLOR_BGR:
+                frames = 0.114 * raw[..., 0] + 0.587 * raw[..., 1] + 0.299 * raw[..., 2]
+            else:
+                frames = 0.299 * raw[..., 0] + 0.587 * raw[..., 1] + 0.114 * raw[..., 2]
+        else:
+            frames = raw.reshape((count, self.header.height, self.header.width)).astype(np.float32)
+            if self.header.color_id in BAYER_IDS:
+                frames = uniform_filter(frames, size=(1, 2, 2))
+
+        return frames, self._timestamps_sec[start:end].copy()
+
+    def close(self) -> None:
+        if not self._file.closed:
+            self._file.close()
+
+
+class CvVideoStream(VideoStream):
+    """Streaming reader for .avi / .mp4 / .mov planetary recordings via OpenCV."""
+
+    def __init__(self, path: str | Path, *, default_fps: float = 30.0) -> None:
+        self.path = Path(path)
+        self._cap = cv2.VideoCapture(str(self.path))
+        if not self._cap.isOpened():
+            raise ValueError(f"Could not open video file with OpenCV: {self.path}")
+
+        width = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        num_frames = int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = float(self._cap.get(cv2.CAP_PROP_FPS))
+        if not np.isfinite(fps) or fps <= 0.1:
+            fps = default_fps
+
+        self.metadata = VideoMetadata(
+            path=self.path,
+            format=self.path.suffix.lstrip(".").lower() or "avi",
+            width=width,
+            height=height,
+            num_frames=num_frames,
+            fps=fps,
+            pixel_depth=8,
+        )
+
+    def read_chunk(self, start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
+        start = max(0, start)
+        end = min(self.metadata.num_frames, end) if self.metadata.num_frames > 0 else end
+        count = max(0, end - start)
+        if count == 0:
+            return (
+                np.empty((0, self.metadata.height, self.metadata.width), dtype=np.float32),
+                np.empty((0,), dtype=np.float64),
+            )
+
+        self._cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+        buf: list[np.ndarray] = []
+        for _ in range(count):
+            ok, frame = self._cap.read()
+            if not ok or frame is None:
+                break
+            if frame.ndim == 3:
+                # OpenCV returns BGR -> convert to float32 luminance
+                gray = (
+                    0.114 * frame[..., 0].astype(np.float32)
+                    + 0.587 * frame[..., 1].astype(np.float32)
+                    + 0.299 * frame[..., 2].astype(np.float32)
+                )
+            else:
+                gray = frame.astype(np.float32)
+            buf.append(gray)
+
+        if not buf:
+            return (
+                np.empty((0, self.metadata.height, self.metadata.width), dtype=np.float32),
+                np.empty((0,), dtype=np.float64),
+            )
+
+        frames = np.stack(buf, axis=0)
+        ts = (np.arange(len(buf), dtype=np.float64) + start) / self.metadata.fps
+        return frames, ts
+
+    def close(self) -> None:
+        self._cap.release()
+
+
+def open_video(path: str | Path, *, default_fps: float = 30.0) -> VideoStream:
+    """Open a .ser, .avi, .mp4, or .mov planetary recording for chunked streaming."""
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Video file not found: {p}")
+    if p.suffix.lower() == ".ser":
+        return SerStream(p, default_fps=default_fps)
+    return CvVideoStream(p, default_fps=default_fps)
+
+
+def write_avi(
+    path: str | Path,
+    frames: np.ndarray,
+    *,
+    fps: float = 30.0,
+    scale_16bit_to_8bit: bool = True,
+) -> Path:
+    """Write a grayscale (N, H, W) array to a lossless/near-lossless 8-bit .avi file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if frames.ndim != 3:
+        raise ValueError(f"Expected (N, H, W) frames, got shape {frames.shape}")
+
+    _, h, w = frames.shape
+    if scale_16bit_to_8bit and float(np.max(frames)) > 255.0:
+        u8 = np.clip(np.round(frames / 257.0), 0, 255).astype(np.uint8)
+    else:
+        u8 = np.clip(np.round(frames), 0, 255).astype(np.uint8)
+
+    # Try lossless FFV1 or raw uncompressed codecs first, fallback to MJPG
+    writer = None
+    for fourcc_str in ("FFV1", "HFYU", "RAW ", "MJPG"):
+        fourcc = cv2.VideoWriter_fourcc(*fourcc_str)
+        candidate = cv2.VideoWriter(str(path), fourcc, fps, (w, h), isColor=True)
+        if candidate.isOpened():
+            writer = candidate
+            break
+        candidate.release()
+
+    if writer is None:
+        raise RuntimeError(f"Failed to initialize OpenCV VideoWriter for {path}")
+
+    try:
+        for frame in u8:
+            bgr = np.repeat(frame[:, :, None], 3, axis=2)
+            writer.write(bgr)
+    finally:
+        writer.release()
+
+    return path

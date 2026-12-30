@@ -1,7 +1,8 @@
-"""Realistic synthetic Jupiter .ser video generator for testing flash detectors.
+"""Realistic synthetic Jupiter .ser / .avi video generator for testing flash detectors.
 
 Simulates:
 - Oblate banded Jupiter disk (flattening = 0.06487) with Minnaert limb darkening & GRS
+- Optional realistic axial planetary rotation (System II/III longitude drift across frames)
 - Mount tracking drift + atmospheric tip/tilt seeing jitter + variable seeing PSF
 - Photon shot noise + camera read noise
 - Ground-truth bolide impact flashes (PSF-shaped, fast-rise / exponential-decay light curve)
@@ -18,6 +19,7 @@ from pathlib import Path
 import numpy as np
 from scipy.ndimage import gaussian_filter, shift
 
+from jupiter_flash.io import write_avi
 from jupiter_flash.ser import write_ser
 
 
@@ -35,8 +37,13 @@ class InjectedEvent:
     psf_sigma: float
 
 
-def _make_jupiter_base(size: int = 256, radius_eq: float = 72.0, tilt_deg: float = 12.0) -> np.ndarray:
-    """Create a noiseless 2D Jupiter disk template centered in a (size, size) canvas."""
+def _make_jupiter_disk(
+    size: int = 256,
+    radius_eq: float = 72.0,
+    tilt_deg: float = 12.0,
+    central_meridian_deg: float = 0.0,
+) -> np.ndarray:
+    """Create a noiseless 2D Jupiter disk template at a given central meridian longitude."""
     cy = size / 2.0
     cx = size / 2.0
     yy, xx = np.mgrid[0:size, 0:size].astype(np.float64)
@@ -57,9 +64,11 @@ def _make_jupiter_base(size: int = 256, radius_eq: float = 72.0, tilt_deg: float
     mu = np.zeros((size, size), dtype=np.float64)
     mu[inside] = np.sqrt(1.0 - r_norm_sq[inside])
 
-    # Normalized planetographic latitude y_lat in [-1, 1]
+    # Spherical planetographic coordinates so rotation wraps realistically across the globe
     y_lat = ry / r_pol
-    x_lon = rx / radius_eq
+    cos_lat = np.sqrt(np.clip(1.0 - y_lat**2, 1e-6, 1.0))
+    sin_lon = np.clip((rx / radius_eq) / cos_lat, -1.0, 1.0)
+    lon_rad = np.arcsin(sin_lon) + np.deg2rad(central_meridian_deg)
 
     # Cloud bands: bright Equatorial Zone + dark NEB/SEB + temperate belts
     albedo = np.full((size, size), 0.78, dtype=np.float64)
@@ -70,20 +79,24 @@ def _make_jupiter_base(size: int = 256, radius_eq: float = 72.0, tilt_deg: float
     albedo -= 0.11 * np.exp(-((y_lat + 0.48) / 0.08) ** 2)   # South Temperate Belt
     albedo -= 0.18 * (np.abs(y_lat) ** 3)                    # Darker polar hoods
 
-    # Subtle wave festoons along belts
-    albedo += 0.025 * np.sin(10.0 * x_lon + 6.0 * y_lat) * np.exp(-((y_lat - 0.14) / 0.12) ** 2)
-    albedo += 0.020 * np.cos(8.0 * x_lon - 5.0 * y_lat) * np.exp(-((y_lat + 0.16) / 0.12) ** 2)
+    # Longitude-locked festoons & white ovals that rotate with the planet
+    albedo += 0.045 * np.sin(8.0 * lon_rad + 5.0 * y_lat) * np.exp(-((y_lat - 0.14) / 0.11) ** 2)
+    albedo += 0.035 * np.cos(6.0 * lon_rad - 4.0 * y_lat) * np.exp(-((y_lat + 0.16) / 0.11) ** 2)
 
-    # Great Red Spot in southern hemisphere
-    grs = np.exp(-(((x_lon + 0.22) / 0.16) ** 2 + ((y_lat + 0.26) / 0.09) ** 2))
-    albedo -= 0.16 * grs
+    # Great Red Spot + Oval BA (high-contrast rotating features!)
+    grs_lon = np.arctan2(np.sin(lon_rad + 0.25), np.cos(lon_rad + 0.25))
+    grs = np.exp(-((grs_lon / 0.19) ** 2 + ((y_lat + 0.26) / 0.095) ** 2))
+    albedo -= 0.20 * grs
+
+    oval_lon = np.arctan2(np.sin(lon_rad - 0.35), np.cos(lon_rad - 0.35))
+    oval_ba = np.exp(-((oval_lon / 0.10) ** 2 + ((y_lat + 0.42) / 0.06) ** 2))
+    albedo += 0.14 * oval_ba
 
     # Minnaert limb darkening (k ~ 0.85 for Jupiter visible/near-IR)
     limb = np.power(np.clip(mu, 0.0, 1.0), 0.85)
     disk_signal = 36000.0 * albedo * limb
     img[inside] = disk_signal[inside]
 
-    # Soften sub-pixel disk edge slightly before seeing PSF
     img = gaussian_filter(img, sigma=0.7)
     return img
 
@@ -95,9 +108,7 @@ def _bolide_lightcurve(
     dt = frame_idx - start_frame
     if dt < 0:
         return 0.0
-    # Smooth rise + exponential decay
     val = (1.0 - np.exp(-dt / rise_frames)) * np.exp(-dt / decay_frames)
-    # Analytical peak normalization
     t_peak = rise_frames * np.log(1.0 + decay_frames / rise_frames)
     peak = (1.0 - np.exp(-t_peak / rise_frames)) * np.exp(-t_peak / decay_frames)
     return float(val / peak) if peak > 0 else 0.0
@@ -110,16 +121,21 @@ def generate_synthetic_jupiter(
     fps: float = 30.0,
     size: int = 256,
     seed: int = 42,
+    rotation_deg_per_min: float = 0.605,  # True Jupiter System III rotation rate (~360° / 9h55m)
     save_manifest: bool = True,
 ) -> tuple[Path, list[InjectedEvent]]:
-    """Generate a synthetic Jupiter .ser video with known bolides and false positives."""
+    """Generate a synthetic Jupiter .ser or .avi video with known bolides and false positives."""
     rng = np.random.default_rng(seed)
-    base_disk = _make_jupiter_base(size=size, radius_eq=72.0, tilt_deg=12.0)
     cx = size / 2.0
     cy = size / 2.0
     yy, xx = np.mgrid[0:size, 0:size].astype(np.float64)
 
-    # Pre-define ground truth events
+    # Scale event timings cleanly for both short (450f) and long (1800f+) clips
+    f1 = min(130, max(20, int(num_frames * 0.28)))
+    f2 = min(max(f1 + 90, int(num_frames * 0.68)), num_frames - 40)
+    f_cr = min(max(f1 + 45, int(num_frames * 0.45)), num_frames - 20)
+    f_limb = min(max(f_cr + 30, int(num_frames * 0.56)), num_frames - 20)
+
     events = [
         InjectedEvent(
             name="bolide_bright",
@@ -127,10 +143,10 @@ def generate_synthetic_jupiter(
             expected_detected=True,
             planet_dx=26.0,
             planet_dy=-14.0,
-            start_frame=130,
-            peak_frame=135,
+            start_frame=f1,
+            peak_frame=f1 + 5,
             duration_frames=28,
-            peak_adu=5200.0,  # ~18-22% local contrast
+            peak_adu=5200.0,
             psf_sigma=1.9,
         ),
         InjectedEvent(
@@ -139,10 +155,10 @@ def generate_synthetic_jupiter(
             expected_detected=True,
             planet_dx=-22.0,
             planet_dy=26.0,
-            start_frame=310,
-            peak_frame=314,
+            start_frame=f2,
+            peak_frame=f2 + 4,
             duration_frames=16,
-            peak_adu=3800.0,  # ~3.5-4% post-seeing contrast on the cloud deck
+            peak_adu=3800.0,
             psf_sigma=1.8,
         ),
         InjectedEvent(
@@ -151,17 +167,17 @@ def generate_synthetic_jupiter(
             expected_detected=False,
             planet_dx=-10.0,
             planet_dy=-25.0,
-            start_frame=205,
-            peak_frame=205,
+            start_frame=f_cr,
+            peak_frame=f_cr,
             duration_frames=1,
             peak_adu=14000.0,
-            psf_sigma=0.35,  # sharp single-pixel hit
+            psf_sigma=0.35,
         ),
         InjectedEvent(
             name="sensor_hot_pixel",
             kind="hot_pixel",
             expected_detected=False,
-            planet_dx=15.0,  # actually fixed in sensor coordinates around (cx+15, cy+10)
+            planet_dx=15.0,
             planet_dy=10.0,
             start_frame=0,
             peak_frame=0,
@@ -175,94 +191,115 @@ def generate_synthetic_jupiter(
             expected_detected=False,
             planet_dx=70.0,
             planet_dy=10.0,
-            start_frame=255,
-            peak_frame=256,
+            start_frame=f_limb,
+            peak_frame=f_limb + 1,
             duration_frames=2,
             peak_adu=4800.0,
             psf_sigma=1.6,
         ),
     ]
 
-    # Generate realistic telescope mount drift + atmospheric tip/tilt jitter
+    # Telescope mount drift + atmospheric tip/tilt jitter
     t = np.arange(num_frames, dtype=np.float64)
-    drift_x = 0.018 * (t - num_frames / 2.0) + 1.5 * np.sin(2 * np.pi * t / 220.0)
-    drift_y = -0.014 * (t - num_frames / 2.0) + 1.2 * np.cos(2 * np.pi * t / 180.0)
-    jitter_x = rng.normal(0.0, 1.15, size=num_frames)
-    jitter_y = rng.normal(0.0, 1.15, size=num_frames)
-    shift_x = drift_x + jitter_x
-    shift_y = drift_y + jitter_y
+    drift_x = 0.015 * (t - num_frames / 2.0) + 1.5 * np.sin(2 * np.pi * t / 220.0)
+    drift_y = -0.012 * (t - num_frames / 2.0) + 1.2 * np.cos(2 * np.pi * t / 180.0)
+    # Clamp total drift so planet always stays comfortably inside canvas
+    drift_x = np.clip(drift_x, -18.0, 18.0)
+    drift_y = np.clip(drift_y, -18.0, 18.0)
+    shift_x = drift_x + rng.normal(0.0, 1.15, size=num_frames)
+    shift_y = drift_y + rng.normal(0.0, 1.15, size=num_frames)
 
-    # Slowly varying atmospheric seeing PSF width
     seeing_sigma = 1.65 + 0.25 * np.sin(2 * np.pi * t / 90.0) + rng.normal(0.0, 0.06, size=num_frames)
     seeing_sigma = np.clip(seeing_sigma, 1.3, 2.3)
+
+    # Pre-render Jupiter disk at keyframes along rotation and interpolate for speed
+    total_rot_deg = rotation_deg_per_min * (num_frames / fps / 60.0)
+    if abs(total_rot_deg) < 0.05:
+        key_frames = [0]
+        key_disks = [_make_jupiter_disk(size=size, radius_eq=72.0, tilt_deg=12.0, central_meridian_deg=0.0)]
+    else:
+        n_keys = max(3, int(np.ceil(abs(total_rot_deg) / 0.25)) + 1)
+        key_frames = np.linspace(0, num_frames - 1, n_keys)
+        key_disks = [
+            _make_jupiter_disk(
+                size=size,
+                radius_eq=72.0,
+                tilt_deg=12.0,
+                central_meridian_deg=total_rot_deg * (kf / max(num_frames - 1, 1)),
+            )
+            for kf in key_frames
+        ]
 
     frames = np.empty((num_frames, size, size), dtype=np.float32)
     sky_bg = 650.0
     hot_x = int(round(cx + 15))
     hot_y = int(round(cy + 10))
 
-    for i in range(num_frames):
-        # Start from noiseless planet disk in planet-centered coordinates
-        planet_scene = base_disk.copy()
+    b1, b2, cr, hp, ls = events
 
-        # Inject planet-locked events BEFORE atmospheric seeing & telescope shift
-        # 1) Bright bolide
-        b1 = events[0]
+    for i in range(num_frames):
+        if len(key_disks) == 1:
+            planet_scene = key_disks[0].copy()
+        else:
+            idx_hi = int(np.searchsorted(key_frames, i, side="right"))
+            idx_hi = min(max(idx_hi, 1), len(key_frames) - 1)
+            idx_lo = idx_hi - 1
+            alpha = (i - key_frames[idx_lo]) / max(key_frames[idx_hi] - key_frames[idx_lo], 1e-6)
+            planet_scene = (1.0 - alpha) * key_disks[idx_lo] + alpha * key_disks[idx_hi]
+
+        # Inject planet-locked events BEFORE seeing & shift
         if b1.start_frame <= i < b1.start_frame + b1.duration_frames + 10:
             amp = b1.peak_adu * _bolide_lightcurve(i, b1.start_frame, rise_frames=2.5, decay_frames=8.5)
             if amp > 5.0:
                 fx, fy = cx + b1.planet_dx, cy + b1.planet_dy
                 planet_scene += amp * np.exp(-((xx - fx) ** 2 + (yy - fy) ** 2) / (2.0 * 0.9**2))
 
-        # 2) Faint bolide
-        b2 = events[1]
         if b2.start_frame <= i < b2.start_frame + b2.duration_frames + 8:
             amp = b2.peak_adu * _bolide_lightcurve(i, b2.start_frame, rise_frames=2.0, decay_frames=5.5)
             if amp > 5.0:
                 fx, fy = cx + b2.planet_dx, cy + b2.planet_dy
                 planet_scene += amp * np.exp(-((xx - fx) ** 2 + (yy - fy) ** 2) / (2.0 * 1.0**2))
 
-        # 3) Limb seeing scintillation (2 frames right on the outer limb)
-        ls = events[4]
         if ls.start_frame <= i < ls.start_frame + ls.duration_frames:
             fx, fy = cx + ls.planet_dx, cy + ls.planet_dy
             planet_scene += ls.peak_adu * np.exp(-((xx - fx) ** 2 + (yy - fy) ** 2) / (2.0 * 1.1**2))
 
-        # Apply atmospheric seeing PSF and telescope shift (sub-pixel spline)
         blurred = gaussian_filter(planet_scene, sigma=float(seeing_sigma[i]))
         shifted = shift(blurred, shift=(shift_y[i], shift_x[i]), order=3, mode="constant", cval=0.0)
         frame = sky_bg + np.clip(shifted, 0.0, None)
 
-        # Apply sensor-plane artifacts AFTER atmosphere & telescope shift:
-        # 4) Single-frame cosmic ray hit on the camera sensor
-        cr = events[2]
+        # Sensor-plane artifacts
         if i == cr.start_frame:
             cr_x = int(round(cx + cr.planet_dx + shift_x[i]))
             cr_y = int(round(cy + cr.planet_dy + shift_y[i]))
-            frame[cr_y, cr_x] += cr.peak_adu
-            frame[cr_y, cr_x + 1] += cr.peak_adu * 0.25
+            if 0 <= cr_y < size and 0 <= cr_x < size - 1:
+                frame[cr_y, cr_x] += cr.peak_adu
+                frame[cr_y, cr_x + 1] += cr.peak_adu * 0.25
 
-        # 5) Persistent sensor hot pixel (fixed on detector, moves relative to planet!)
-        frame[hot_y, hot_x] += events[3].peak_adu
+        frame[hot_y, hot_x] += hp.peak_adu
 
-        # Add photon shot noise (gain ~ 0.4 e-/ADU) + camera read noise (~160 ADU)
+        # Photon shot noise + camera read noise
         gain = 0.4
         electrons = np.clip(frame * gain, 1.0, None)
         noisy = rng.poisson(electrons).astype(np.float64) / gain
         noisy += rng.normal(0.0, 160.0, size=frame.shape)
-
         frames[i] = np.clip(noisy, 0.0, 65535.0).astype(np.float32)
 
-    out = write_ser(output_path, frames, fps=fps, pixel_depth=16)
+    out_path = Path(output_path)
+    if out_path.suffix.lower() == ".avi":
+        out = write_avi(out_path, frames, fps=fps)
+    else:
+        out = write_ser(out_path, frames, fps=fps, pixel_depth=16)
 
     if save_manifest:
         manifest_path = out.with_suffix(".truth.json")
         manifest = {
-            "ser_file": str(out),
+            "video_file": str(out),
             "num_frames": num_frames,
             "fps": fps,
             "size": size,
             "seed": seed,
+            "rotation_deg_per_min": rotation_deg_per_min,
             "events": [asdict(e) for e in events],
         }
         manifest_path.write_text(json.dumps(manifest, indent=2))

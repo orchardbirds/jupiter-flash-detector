@@ -24,14 +24,15 @@ def save_diagnostic_plots(result: ScanResult, out_dir: str | Path) -> list[Path]
     # 1. Overview figure: Reference Jupiter | Max - Median | Matched-Filter SNR Map
     fig, axes = plt.subplots(1, 3, figsize=(15, 5), constrained_layout=True)
     fig.suptitle(
-        f"Jupiter Impact-Flash Scan ({result.num_frames} frames @ {result.fps:.1f} fps) — "
+        f"Jupiter Impact-Flash Scan ({result.num_frames} frames @ {result.fps:.1f} fps | "
+        f"bg={result.background_mode}, backend={result.backend_used}, chunks={result.num_chunks}) — "
         f"{len(result.confirmed_bolides)} Confirmed / {len(result.rejected_candidates)} Rejected",
-        fontsize=13,
+        fontsize=12,
         fontweight="bold",
     )
 
     axes[0].imshow(result.median_image, cmap="copper", origin="lower")
-    axes[0].set_title("Aligned Median Jupiter")
+    axes[0].set_title("Aligned Reference Jupiter")
     axes[0].set_xlabel("X (px)")
     axes[0].set_ylabel("Y (px)")
 
@@ -39,7 +40,7 @@ def save_diagnostic_plots(result: ScanResult, out_dir: str | Path) -> list[Path]
     im1 = axes[1].imshow(
         result.max_minus_median, cmap="inferno", origin="lower", vmin=0, vmax=vmax_diff
     )
-    axes[1].set_title("DeTeCt-Style Max − Median")
+    axes[1].set_title("Max Residual (Rolling BG Subtracted)")
     axes[1].set_xlabel("X (px)")
     fig.colorbar(im1, ax=axes[1], fraction=0.046, pad=0.04, label="Residual ADU")
 
@@ -47,11 +48,10 @@ def save_diagnostic_plots(result: ScanResult, out_dir: str | Path) -> list[Path]
     im2 = axes[2].imshow(
         result.max_mf_snr_map, cmap="magma", origin="lower", vmin=0, vmax=vmax_snr
     )
-    axes[2].set_title("Peak Matched-Filter SNR")
+    axes[2].set_title("Peak 3D Matched-Filter SNR")
     axes[2].set_xlabel("X (px)")
     fig.colorbar(im2, ax=axes[2], fraction=0.046, pad=0.04, label="SNR (σ)")
 
-    # Overlay candidate markers on all three panels
     for c in result.candidates:
         color = "#22ff88" if c.is_bolide else "#ff5566"
         ls = "-" if c.is_bolide else "--"
@@ -79,25 +79,16 @@ def save_diagnostic_plots(result: ScanResult, out_dir: str | Path) -> list[Path]
         fig, axes = plt.subplots(
             n_show,
             2,
-            figsize=(12, 2.8 * n_show),
+            figsize=(12, 2.9 * n_show),
             gridspec_kw={"width_ratios": [1.0, 2.6]},
             constrained_layout=True,
         )
         if n_show == 1:
             axes = np.array([axes])
 
-        h, w = result.median_image.shape
-        t_sec = result.timestamps_sec
-
         for row, c in enumerate(result.candidates[:n_show]):
             ax_img, ax_lc = axes[row]
-            r = 14
-            py, px = int(round(c.y)), int(round(c.x))
-            y0, y1 = max(0, py - r), min(h, py + r + 1)
-            x0, x1 = max(0, px - r), min(w, px + r + 1)
-            patch = result.residual_cube[c.peak_frame, y0:y1, x0:x1]
-
-            ax_img.imshow(patch, cmap="inferno", origin="lower")
+            ax_img.imshow(c.peak_patch, cmap="inferno", origin="lower")
             status = "BOLIDE CANDIDATE" if c.is_bolide else "REJECTED"
             title_color = "#0b875b" if c.is_bolide else "#c0392b"
             ax_img.set_title(
@@ -109,12 +100,16 @@ def save_diagnostic_plots(result: ScanResult, out_dir: str | Path) -> list[Path]
             ax_img.set_xticks([])
             ax_img.set_yticks([])
 
+            t_sec = np.asarray(c.lightcurve_time_sec)
             lc_snr = np.asarray(c.lightcurve_snr)
             ax_lc.plot(t_sec, lc_snr, color="#1f77b4", lw=1.1, label="Aperture SNR")
             ax_lc.axhline(3.0, color="#999999", ls=":", lw=1.0, label="3σ threshold")
+
+            t_start = c.peak_time_sec - (c.peak_frame - c.start_frame) / result.fps
+            t_end = c.peak_time_sec + (c.end_frame - c.peak_frame) / result.fps
             ax_lc.axvspan(
-                t_sec[c.start_frame],
-                t_sec[c.end_frame],
+                t_start,
+                t_end,
                 color="#22cc77" if c.is_bolide else "#ee5566",
                 alpha=0.22,
             )

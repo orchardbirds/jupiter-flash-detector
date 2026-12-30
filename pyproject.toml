@@ -1,16 +1,20 @@
 [project]
 name = "jupiter-flash-detector"
-version = "0.1.0"
-description = "Native macOS/Python planetary impact-flash detector for .ser Jupiter videos (DeTeCt-style differential photometry + false-positive filtering)"
+version = "0.2.0"
+description = "Native macOS / Apple Silicon Python impact-flash detector for Jupiter .ser and .avi planetary videos"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=2.0",
     "scipy>=1.14",
     "matplotlib>=3.9",
+    "opencv-python-headless>=4.10",
 ]
 
 [project.optional-dependencies]
+mlx = [
+    "mlx>=0.20; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
 dev = [
     "pytest>=8.0",
 ]

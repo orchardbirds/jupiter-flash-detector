@@ -1,3 +1,3 @@
-"""Jupiter impact-flash detector for .ser planetary video files."""
+"""Jupiter impact-flash detector for .ser and .avi planetary video files."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
