@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+dist/
+build/
+
+# Generated data & scan artifacts
+data/
+results/
+*.ser
+*.avi
+*.truth.json
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
