@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
+import threading
+import time
+import urllib.error
+import urllib.request
 
 import numpy as np
 from PIL import Image
@@ -16,6 +21,7 @@ from jupiter_flash.detector import DetectorConfig, scan_file, scan_video
 from jupiter_flash.physics import estimate_bolide_physics, pixel_to_jupiter_latlon
 from jupiter_flash.ser import COLOR_BAYER_RGGB, SER_HEADER_SIZE, read_ser, read_ser_header, write_ser
 from jupiter_flash.synthetic import generate_synthetic_jupiter
+from jupiter_flash.ui import create_ui_server
 
 
 def _assert_matches_truth(result, events) -> None:
@@ -320,6 +326,80 @@ def test_injection_recovery_calibration_curve(tmp_path: Path) -> None:
     assert points[-1].completeness == 1.0
     assert (tmp_path / "cal_out" / "sensitivity_curve.png").exists()
     assert (tmp_path / "cal_out" / "calibration_report.json").exists()
+
+
+def test_ui_server_status_upload_and_artifact_serving(tmp_path: Path) -> None:
+    ser_path, _ = generate_synthetic_jupiter(
+        tmp_path / "ui_upload.ser",
+        num_frames=360,
+        fps=30.0,
+        size=256,
+        seed=42,
+        save_manifest=False,
+    )
+
+    server, _ = create_ui_server(host="127.0.0.1", port=0, work_dir=tmp_path / "ui_work")
+    port = server.server_address[1]
+    base_url = f"http://127.0.0.1:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        # 1. Index page & /api/status
+        with opener.open(f"{base_url}/") as resp:
+            assert resp.status == 200
+            assert "Jupiter Impact-Flash Detector" in resp.read().decode("utf-8")
+
+        with opener.open(f"{base_url}/api/status") as resp:
+            status = json.loads(resp.read().decode("utf-8"))
+            assert status["default_backend"] in ("mlx", "cpu")
+
+        # 2. Stream-upload .ser file via POST /api/upload
+        raw_ser = ser_path.read_bytes()
+        req = urllib.request.Request(
+            f"{base_url}/api/upload?filename=ui_upload.ser&backend=cpu&bg_mode=rolling",
+            data=raw_ser,
+            method="POST",
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        with opener.open(req) as resp:
+            assert resp.status == 202
+            job_id = json.loads(resp.read().decode("utf-8"))["job_id"]
+
+        # 3. Poll /api/jobs/<job_id> until completed
+        deadline = time.time() + 60.0
+        job_data = None
+        while time.time() < deadline:
+            with opener.open(f"{base_url}/api/jobs/{job_id}") as resp:
+                job_data = json.loads(resp.read().decode("utf-8"))
+            if job_data["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.2)
+
+        assert job_data is not None and job_data["status"] == "completed", job_data
+        summary = job_data["summary"]
+        assert summary["total_confirmed_bolides"] == 2
+
+        # 4. Serve generated PVOL CSV and blink GIF via /artifacts/<job_id>/...
+        with opener.open(f"{base_url}/artifacts/{job_id}/pvol_monitoring_log.csv") as resp:
+            assert resp.status == 200
+            assert "ui_upload.ser" in resp.read().decode("utf-8")
+
+        gif_rel = next(iter(summary["entries"][0]["blink_gifs_rel"].values()))
+        with opener.open(f"{base_url}/artifacts/{job_id}/{gif_rel}") as resp:
+            assert resp.status == 200
+            assert resp.read(6) in (b"GIF89a", b"GIF87a")
+
+        # 5. Path traversal attempt must be rejected
+        try:
+            opener.open(f"{base_url}/artifacts/{job_id}/../../ui_upload.ser")
+            raise AssertionError("Expected 404 on path traversal")
+        except urllib.error.HTTPError as err:
+            assert err.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_backend_resolution_and_optional_mlx_parity(tmp_path: Path) -> None:

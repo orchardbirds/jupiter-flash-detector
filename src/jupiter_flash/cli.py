@@ -13,6 +13,7 @@ from jupiter_flash.batch import scan_directory
 from jupiter_flash.calibration import run_injection_recovery_calibration
 from jupiter_flash.detector import DetectorConfig, scan_file
 from jupiter_flash.synthetic import generate_synthetic_jupiter
+from jupiter_flash.ui import launch_ui
 from jupiter_flash.visualize import save_candidate_blink_gifs, save_diagnostic_plots
 
 
@@ -244,6 +245,16 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ui(args: argparse.Namespace) -> int:
+    launch_ui(
+        host=args.host,
+        port=args.port,
+        work_dir=args.work_dir,
+        open_browser=not args.no_browser,
+    )
+    return 0
+
+
 def _add_scan_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--out-dir", default="results")
     p.add_argument("--fps", type=float, default=30.0, help="Fallback FPS if container has none")
@@ -312,6 +323,16 @@ def main() -> int:
     p_cal.add_argument("--backend", choices=["auto", "mlx", "cpu"], default="auto")
     p_cal.add_argument("--seed", type=int, default=123)
     p_cal.set_defaults(func=_cmd_calibrate)
+
+    p_ui = sub.add_parser(
+        "ui",
+        help="Launch the local drag-and-drop web UI for scanning and reviewing blink GIFs",
+    )
+    p_ui.add_argument("--host", default="127.0.0.1")
+    p_ui.add_argument("--port", type=int, default=8765)
+    p_ui.add_argument("--work-dir", default=None, help="Directory for UI scan outputs & uploads")
+    p_ui.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab")
+    p_ui.set_defaults(func=_cmd_ui)
 
     args = parser.parse_args()
     return args.func(args)

@@ -9,7 +9,7 @@ import html
 import json
 from pathlib import Path
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from jupiter_flash import __version__
 from jupiter_flash.detector import DetectorConfig, scan_file
@@ -331,6 +331,7 @@ def scan_directory(
     default_fps: float = 30.0,
     resume: bool = True,
     gif_include_rejected: bool = False,
+    on_progress: Optional[Callable[[int, int, str], None]] = None,
 ) -> BatchSummary:
     """Batch-scan a directory of .ser/.avi captures with resume, blink GIFs, PVOL logs, and HTML."""
     in_root = Path(input_dir).resolve()
@@ -356,8 +357,10 @@ def scan_directory(
     scanned_now = 0
     resumed_count = 0
 
-    for vid_path in videos:
+    for idx, vid_path in enumerate(videos):
         rel_str = str(vid_path.relative_to(in_root))
+        if on_progress is not None:
+            on_progress(idx, len(videos), f"Scanning {rel_str} ({idx + 1}/{len(videos)})...")
         stat = vid_path.stat()
 
         cached = cached_by_rel.get(rel_str)
@@ -469,5 +472,7 @@ def scan_directory(
     _write_pvol_txt(summary, pvol_txt)
     _write_html_report(summary, html_report)
     summary_json_path.write_text(json.dumps(asdict(summary), indent=2), encoding="utf-8")
+    if on_progress is not None:
+        on_progress(len(videos), len(videos), "Completed batch scan.")
 
     return summary

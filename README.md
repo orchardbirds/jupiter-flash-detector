@@ -10,7 +10,8 @@ A fast, native-Python planetary impact-flash detector for **`.ser`** and **`.avi
 1. **Multi-format, constant-memory streaming (`.ser`, `.avi`, `.mp4`, `.mov`):**
    - Native SER v3 binary reader/writer (178-byte header, 8/16-bit mono, RGB/BGR, **OpenCV Bayer CFA demosaicing** for ZWO ASI RGGB/GRBG/GBRG/BGGR color cameras, and per-frame UTC trailer timestamps).
    - Scans multi-GB captures in overlapping chunks (`--chunk-frames`, `--overlap-frames`) with automatic candidate deduplication across chunk boundaries.
-2. **Overnight batch scanning (`scan-dir`), blink GIFs & PVOL logs:**
+2. **Local drag-and-drop Web UI (`jupiter-flash ui`) + overnight batch scanning (`scan-dir`):**
+   - Zero-dependency local browser dashboard (`http://127.0.0.1:8765`) for dragging in `.ser`/`.avi`/`.mp4` files, scanning multi-GB local capture folders in-place, running a 1-click synthetic night demo, watching live progress, and reviewing animated blink GIFs.
    - Recursively scans an entire night's folder with `--resume` caching.
    - Exports side-by-side **animated blink GIFs** (`Aligned Jupiter | Residual Flash`) for 2-second human verification.
    - Writes **DeTeCt/PVOL-compatible logs** (`pvol_monitoring_log.csv` + `pvol_monitoring_log.txt`) recording exact UTC intervals and total net monitored time—including null-detection captures needed for outer Solar System impact-rate statistics.
@@ -45,32 +46,38 @@ A fast, native-Python planetary impact-flash detector for **`.ser`** and **`.avi
 
 ## Quickstart
 ```bash
-# Run directly without cloning via uvx:
-uvx --from git+https://github.com/orchardbirds/jupiter-flash-detector jupiter-flash --help
+# Launch the local drag-and-drop Web UI directly with uvx (no clone required):
+uvx --from git+https://github.com/orchardbirds/jupiter-flash-detector jupiter-flash ui
 
 # Or clone and install locally (with Apple Silicon MLX GPU extra + tests):
 git clone https://github.com/orchardbirds/jupiter-flash-detector.git
 cd jupiter-flash-detector
 uv sync --extra mlx --extra dev
 
-# 1. Generate a realistic synthetic Jupiter capture (--bayer-rggb, --clouds, --satellite, --field-rotation)
+# 1. Launch the local drag-and-drop Web UI (opens http://127.0.0.1:8765)
+uv run jupiter-flash ui
+
+# 2. Generate a realistic synthetic Jupiter capture (--bayer-rggb, --clouds, --satellite, --field-rotation)
 uv run jupiter-flash generate --output data/synthetic_jupiter.ser --frames 450 --clouds --satellite
 
-# 2. Scan a single .ser or .avi recording (plots, JSON report with bolide physics, and blink GIFs)
+# 3. Scan a single .ser or .avi recording (plots, JSON report with bolide physics, and blink GIFs)
 uv run jupiter-flash scan data/synthetic_jupiter.ser --out-dir results/single_run
 
-# 3. Batch-scan an entire night's folder (PVOL CSV/TXT logs, blink GIFs, and standalone index.html)
+# 4. Batch-scan an entire night's folder (PVOL CSV/TXT logs, blink GIFs, and standalone index.html)
 uv run jupiter-flash scan-dir data/ --out-dir results/night_report
 
-# 4. Run injection-recovery sensitivity calibration curve
+# 5. Run injection-recovery sensitivity calibration curve
 uv run jupiter-flash calibrate --out-dir results/calibration
 
-# 5. Benchmark CPU vs. Apple Silicon MLX Metal GPU on your Mac
+# 6. Benchmark CPU vs. Apple Silicon MLX Metal GPU on your Mac
 uv run jupiter-flash benchmark --frames 1500
 
-# 6. Run the full 14-test suite
+# 7. Run the full 15-test suite
 uv run pytest -v
 ```
+
+## Contributing & Community
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the **Real Telescope Capture Report** issue template if you test `jupiter-flash-detector` on real Jupiter `.ser`/`.avi` footage!
 
 ## Testing with Real Telescope Footage
 Raw lossless `.ser` captures are typically hundreds of megabytes to several gigabytes and are not bundled here. To scan real amateur ZWO/FireCapture Jupiter footage, grab sample `.ser` files from the [Cloudy Nights Planetary Imaging Free SER File Thread](https://www.cloudynights.com/forums/topic/903741-the-planetary-imaging-free-ser-file-thread/) and run:
