@@ -162,12 +162,21 @@ def _write_pvol_txt(summary: BatchSummary, txt_path: Path) -> None:
                     peak_utc_str = " UTC=" + _fmt_utc(t0 + timedelta(seconds=float(c["peak_time_sec"])))
                 except ValueError:
                     pass
+            phys = c.get("physics") or {}
+            phys_str = ""
+            if phys.get("peak_apparent_mag") is not None:
+                phys_str = (
+                    f" | m_V≈{phys['peak_apparent_mag']:.1f} | "
+                    f"E_kin≈{phys['kinetic_energy_kt_tnt']:.1f} kt TNT | "
+                    f"D≈{phys['impactor_diameter_m']:.1f}m | "
+                    f"Lat={phys['planetographic_lat_deg']:+.1f}°, CM{phys['cm_offset_lon_deg']:+.1f}°"
+                )
             lines.append(
                 f"    -> Candidate #{c['candidate_id']}: t={c['peak_time_sec']:.2f}s "
                 f"(frame {c['peak_frame']}){peak_utc_str} | "
                 f"offset=({c['planet_dx']:+.1f}, {c['planet_dy']:+.1f})px | "
                 f"MF_SNR={c['peak_mf_snr']:.1f}σ | dur={c['duration_sec']:.2f}s | "
-                f"PSF_σ={c['psf_sigma_px']:.2f}px"
+                f"PSF_σ={c['psf_sigma_px']:.2f}px{phys_str}"
             )
     txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -196,6 +205,18 @@ def _write_html_report(summary: BatchSummary, html_path: Path) -> None:
                 if gif_rel
                 else ""
             )
+            phys = c.get("physics") or {}
+            phys_line = ""
+            if phys.get("peak_apparent_mag") is not None:
+                phys_line = (
+                    f"<br/><span style='color:#9dd9ff'>"
+                    f"Est. Physics: m<sub>V</sub> &approx; {phys['peak_apparent_mag']:.1f} | "
+                    f"E<sub>kin</sub> &approx; {phys['kinetic_energy_kt_tnt']:.1f} kt TNT "
+                    f"({phys['optical_energy_gj']:.0f} GJ optical) | "
+                    f"Diameter &approx; {phys['impactor_diameter_m']:.1f} m | "
+                    f"Jupiter Lat {phys['planetographic_lat_deg']:+.1f}&deg;, "
+                    f"CM{phys['cm_offset_lon_deg']:+.1f}&deg;</span>"
+                )
             gif_blocks.append(
                 f"""
                 <div class="cand-box">
@@ -206,7 +227,7 @@ def _write_html_report(summary: BatchSummary, html_path: Path) -> None:
                     Duration = {c['duration_frames']}f ({c['duration_sec']:.2f}s) |
                     PSF &sigma; = {c['psf_sigma_px']:.2f}px |
                     Drift = {c['centroid_drift_px']:.1f}px |
-                    Offset = ({c['planet_dx']:+.1f}, {c['planet_dy']:+.1f})px
+                    Offset = ({c['planet_dx']:+.1f}, {c['planet_dy']:+.1f})px{phys_line}
                   </div>
                   {gif_img}
                 </div>

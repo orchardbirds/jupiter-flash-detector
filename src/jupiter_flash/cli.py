@@ -10,6 +10,7 @@ import time
 
 from jupiter_flash.accel import mlx_available
 from jupiter_flash.batch import scan_directory
+from jupiter_flash.calibration import run_injection_recovery_calibration
 from jupiter_flash.detector import DetectorConfig, scan_file
 from jupiter_flash.synthetic import generate_synthetic_jupiter
 from jupiter_flash.visualize import save_candidate_blink_gifs, save_diagnostic_plots
@@ -74,7 +75,14 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         f"{len(result.rejected_candidates)} rejected false positive(s)"
     )
 
-    for c in result.candidates:
+    shown = list(result.confirmed_bolides)
+    rejected_to_show = (
+        list(result.rejected_candidates) if args.verbose else list(result.rejected_candidates[:10])
+    )
+    shown.extend(rejected_to_show)
+    shown.sort(key=lambda c: c.candidate_id)
+
+    for c in shown:
         status = "CONFIRMED BOLIDE" if c.is_bolide else "REJECTED"
         print(
             f"  #{c.candidate_id} [{status}] t={c.peak_time_sec:5.2f}s (f={c.peak_frame:4d}) | "
@@ -82,8 +90,21 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             f"MF_SNR={c.peak_mf_snr:5.1f}σ | dur={c.duration_frames:2d}f ({c.duration_sec:.2f}s) | "
             f"PSF_σ={c.psf_sigma_px:.2f}px | drift={c.centroid_drift_px:.1f}px | limb={c.limb_distance_px:.1f}px"
         )
+        if c.is_bolide and c.physics is not None and c.physics.peak_apparent_mag is not None:
+            p = c.physics
+            print(
+                f"       physics: m_V≈{p.peak_apparent_mag:.1f} | "
+                f"E_kin≈{p.kinetic_energy_kt_tnt:.1f} kt TNT ({p.optical_energy_gj:.0f} GJ opt) | "
+                f"D≈{p.impactor_diameter_m:.1f} m | "
+                f"Lat={p.planetographic_lat_deg:+.1f}°, CM{p.cm_offset_lon_deg:+.1f}°"
+            )
         if c.rejection_reasons:
             print(f"       reasons: {', '.join(c.rejection_reasons)}")
+    if not args.verbose and len(result.rejected_candidates) > 10:
+        print(
+            f"  ... ({len(result.rejected_candidates) - 10} additional rejected artifacts omitted; "
+            f"pass --verbose to list all)"
+        )
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -192,6 +213,37 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_calibrate(args: argparse.Namespace) -> int:
+    """Run synthetic injection-recovery sensitivity calibration curve."""
+    t0 = time.perf_counter()
+    points = run_injection_recovery_calibration(
+        args.out_dir,
+        trials_per_level=args.trials,
+        num_frames=args.frames,
+        backend=args.backend,
+        seed=args.seed,
+    )
+    dt = time.perf_counter() - t0
+    print(f"Injection-recovery calibration completed in {dt:.1f}s:")
+    print(
+        f"  {'Contrast':>9s} | {'Recov':>7s} | {'FP':>3s} | {'Mean SNR':>8s} | "
+        f"{'m_V':>5s} | {'E_kin (kt)':>10s} | {'Diam (m)':>8s}"
+    )
+    print("  " + "-" * 66)
+    for p in points:
+        snr_s = f"{p.mean_mf_snr:.1f}σ" if p.mean_mf_snr is not None else "   —"
+        mag_s = f"{p.mean_peak_mag:.1f}" if p.mean_peak_mag is not None else "  —"
+        kt_s = f"{p.mean_kinetic_kt:.1f}" if p.mean_kinetic_kt is not None else "    —"
+        d_s = f"{p.mean_diameter_m:.1f}" if p.mean_diameter_m is not None else "   —"
+        print(
+            f"  {p.approx_post_seeing_contrast_pct:8.2f}% | {p.detected:2d}/{p.trials:<2d}   | "
+            f"{p.false_positives:3d} | {snr_s:>8s} | {mag_s:>5s} | {kt_s:>10s} | {d_s:>8s}"
+        )
+    print(f"Saved curve:  {Path(args.out_dir) / 'sensitivity_curve.png'}")
+    print(f"Saved report: {Path(args.out_dir) / 'calibration_report.json'}")
+    return 0
+
+
 def _add_scan_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--out-dir", default="results")
     p.add_argument("--fps", type=float, default=30.0, help="Fallback FPS if container has none")
@@ -205,6 +257,7 @@ def _add_scan_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--overlap-frames", type=int, default=60)
     p.add_argument("--backend", choices=["auto", "mlx", "cpu"], default="auto")
     p.add_argument("--gif-all", action="store_true", help="Export blink GIFs for rejected candidates too")
+    p.add_argument("--verbose", action="store_true", help="Print all rejected artifacts")
 
 
 def main() -> int:
@@ -248,6 +301,17 @@ def main() -> int:
     p_bench.add_argument("--size", type=int, default=256)
     p_bench.add_argument("--chunk-frames", type=int, default=750)
     p_bench.set_defaults(func=_cmd_benchmark)
+
+    p_cal = sub.add_parser(
+        "calibrate",
+        help="Run injection-recovery sensitivity calibration curve (completeness vs. contrast)",
+    )
+    p_cal.add_argument("--out-dir", default="results/calibration")
+    p_cal.add_argument("--trials", type=int, default=2)
+    p_cal.add_argument("--frames", type=int, default=240)
+    p_cal.add_argument("--backend", choices=["auto", "mlx", "cpu"], default="auto")
+    p_cal.add_argument("--seed", type=int, default=123)
+    p_cal.set_defaults(func=_cmd_calibrate)
 
     args = parser.parse_args()
     return args.func(args)

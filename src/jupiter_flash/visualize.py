@@ -188,7 +188,9 @@ def save_diagnostic_plots(result: ScanResult, out_dir: str | Path) -> list[Path]
     axes[2].set_xlabel("X (px)")
     fig.colorbar(im2, ax=axes[2], fraction=0.046, pad=0.04, label="SNR (σ)")
 
-    for c in result.candidates:
+    # Always show every confirmed bolide; cap rejected markers to top 8 so noisy captures stay legible
+    to_overlay = list(result.confirmed_bolides) + list(result.rejected_candidates[:8])
+    for c in to_overlay:
         color = "#22ff88" if c.is_bolide else "#ff5566"
         ls = "-" if c.is_bolide else "--"
         label = f"B{c.candidate_id}" if c.is_bolide else f"X{c.candidate_id}"
@@ -257,7 +259,16 @@ def save_diagnostic_plots(result: ScanResult, out_dir: str | Path) -> list[Path]
                 f"Dur={c.duration_frames}f ({c.duration_sec:.2f}s) | "
                 f"PSF σ={c.psf_sigma_px:.2f}px | Drift={c.centroid_drift_px:.1f}px | Limb={c.limb_distance_px:.1f}px"
             )
-            if not c.is_bolide:
+            if c.is_bolide and c.physics is not None and c.physics.peak_apparent_mag is not None:
+                p = c.physics
+                lat_s = f"{p.planetographic_lat_deg:+.1f}°" if p.planetographic_lat_deg is not None else "N/A"
+                lon_s = f"CM{p.cm_offset_lon_deg:+.1f}°" if p.cm_offset_lon_deg is not None else "N/A"
+                meta += (
+                    f"\nEst. Physics: m_V≈{p.peak_apparent_mag:.1f} | "
+                    f"E_kin≈{p.kinetic_energy_kt_tnt:.1f} kt TNT ({p.optical_energy_gj:.0f} GJ opt) | "
+                    f"D≈{p.impactor_diameter_m:.1f} m | Lat={lat_s}, {lon_s}"
+                )
+            elif not c.is_bolide:
                 wrapped_reasons = textwrap.fill(
                     f"Rejected: {'; '.join(c.rejection_reasons)}", width=92
                 )

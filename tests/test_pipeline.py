@@ -11,7 +11,9 @@ from PIL import Image
 
 from jupiter_flash.accel import mlx_available, resolve_backend
 from jupiter_flash.batch import scan_directory
+from jupiter_flash.calibration import run_injection_recovery_calibration
 from jupiter_flash.detector import DetectorConfig, scan_file, scan_video
+from jupiter_flash.physics import estimate_bolide_physics, pixel_to_jupiter_latlon
 from jupiter_flash.ser import COLOR_BAYER_RGGB, SER_HEADER_SIZE, read_ser, read_ser_header, write_ser
 from jupiter_flash.synthetic import generate_synthetic_jupiter
 
@@ -255,6 +257,69 @@ def test_batch_scan_dir_blink_gifs_pvol_logs_and_resume(tmp_path: Path) -> None:
     assert resumed.files_total == 2
     assert resumed.files_scanned_now == 0
     assert resumed.files_resumed == 2
+
+
+def test_bolide_physics_energy_diameter_and_latlon() -> None:
+    # Center of Jupiter -> (0 deg lat, 0 deg CM offset)
+    lat0, lon0 = pixel_to_jupiter_latlon(0.0, 0.0, r_eq=72.0, r_pol=67.33)
+    assert lat0 == 0.0 and lon0 == 0.0
+
+    # Southern hemisphere east of CM
+    lat_s, lon_e = pixel_to_jupiter_latlon(36.0, -33.66, r_eq=72.0, r_pol=67.33)
+    assert lat_s is not None and -40.0 < lat_s < -25.0
+    assert lon_e is not None and 25.0 < lon_e < 45.0
+
+    # Typical June 2010-like amateur bolide: peak ~4e-4 of Jupiter disk (~m_V ~ +5.8), ~0.5s effective duration
+    lc = np.zeros(100, dtype=np.float32)
+    lc[40:55] = 400.0  # 15 frames @ 30 fps = 0.5s, peak = 4e-4 of 1e6 ADU disk
+    phys = estimate_bolide_physics(
+        lightcurve_adu=lc,
+        start_idx=40,
+        end_idx=54,
+        fps=30.0,
+        jupiter_total_flux_adu=1_000_000.0,
+        planet_dx=26.0,
+        planet_dy=-14.0,
+        r_eq=72.0,
+        r_pol=67.33,
+    )
+    assert phys.peak_apparent_mag is not None and 5.0 < phys.peak_apparent_mag < 6.5
+    assert phys.kinetic_energy_kt_tnt is not None and 50.0 < phys.kinetic_energy_kt_tnt < 1000.0
+    assert phys.impactor_diameter_m is not None and 3.0 < phys.impactor_diameter_m < 25.0
+    assert phys.planetographic_lat_deg is not None and phys.planetographic_lat_deg < 0.0
+
+
+def test_tight_roi_jupiter_scan_and_physics_populated(tmp_path: Path) -> None:
+    # Tight 168x168 ROI where a 144px Jupiter disk fills ~86% of the frame width
+    ser_path, events = generate_synthetic_jupiter(
+        tmp_path / "jupiter_tight_roi.ser",
+        num_frames=360,
+        fps=30.0,
+        size=184,
+        seed=42,
+    )
+    result = scan_file(ser_path)
+    _assert_matches_truth(result, events)
+    for c in result.confirmed_bolides:
+        assert c.physics is not None
+        assert c.physics.peak_apparent_mag is not None
+        assert c.physics.kinetic_energy_kt_tnt is not None and c.physics.kinetic_energy_kt_tnt > 0
+        assert c.physics.impactor_diameter_m is not None and c.physics.impactor_diameter_m > 0
+        assert c.physics.planetographic_lat_deg is not None
+
+
+def test_injection_recovery_calibration_curve(tmp_path: Path) -> None:
+    points = run_injection_recovery_calibration(
+        tmp_path / "cal_out",
+        amplitudes_adu=(1200.0, 5500.0),
+        trials_per_level=1,
+        num_frames=180,
+        seed=7,
+    )
+    assert len(points) == 2
+    assert points[-1].completeness == 1.0
+    assert (tmp_path / "cal_out" / "sensitivity_curve.png").exists()
+    assert (tmp_path / "cal_out" / "calibration_report.json").exists()
 
 
 def test_backend_resolution_and_optional_mlx_parity(tmp_path: Path) -> None:

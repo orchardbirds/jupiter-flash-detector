@@ -36,6 +36,11 @@ from jupiter_flash.accel import (
     vectorized_planet_centroids,
 )
 from jupiter_flash.io import VideoStream, open_video
+from jupiter_flash.physics import (
+    BolidePhysics,
+    estimate_bolide_physics,
+    estimate_jupiter_limb_radii,
+)
 from jupiter_flash.ser import SerVideo
 
 
@@ -51,6 +56,8 @@ class DetectorConfig:
     max_sensor_defect_snr: float = 15.0
     max_raw_to_mf_snr_ratio: float = 1.8
     max_centroid_drift_px: float = 3.5  # Rejects streaking satellites / moving transits
+    max_dipole_ratio: float = 0.72  # Rejects seeing-warp +/- edge dipoles (real bolides are monopoles)
+    min_dipole_neg_snr: float = 4.0
     psf_match_sigma_px: float = 1.4
     temporal_match_sigma_frames: float = 1.5
     peak_separation_px: int = 11
@@ -89,8 +96,10 @@ class FlashCandidate:
     center_flux_fraction: float
     limb_distance_px: float
     centroid_drift_px: float
+    dipole_ratio: float
     is_bolide: bool
     rejection_reasons: list[str]
+    physics: Optional[BolidePhysics]
     lightcurve_time_sec: list[float]
     lightcurve_adu: list[float]
     lightcurve_snr: list[float]
@@ -151,7 +160,11 @@ class ScanResult:
 
 
 def _estimate_sky_backgrounds(frames: np.ndarray, border: int = 12) -> np.ndarray:
-    """Vectorized per-frame sky background estimate from the outer image border."""
+    """Vectorized per-frame sky background estimate robust to tight planetary ROIs.
+
+    Uses the 10th percentile of the outer border (so dark sky corners are selected even when
+    a large planet fills 80-90% of the ROI) and clamps to 0 when the entire frame is bright.
+    """
     b = min(border, frames.shape[1] // 6, frames.shape[2] // 6)
     b = max(b, 2)
     n = frames.shape[0]
@@ -160,7 +173,11 @@ def _estimate_sky_backgrounds(frames: np.ndarray, border: int = 12) -> np.ndarra
     left = frames[:, b:-b, :b].reshape(n, -1)
     right = frames[:, b:-b, -b:].reshape(n, -1)
     ring = np.concatenate([top, bottom, left, right], axis=1)
-    return np.median(ring, axis=1).astype(np.float32)
+    sky = np.percentile(ring, 10, axis=1).astype(np.float32)
+    # If the frame has no dark sky at all (e.g. tight lunar/surface mosaic), avoid subtracting surface
+    frame_hi = np.percentile(frames.reshape(n, -1), 99.0, axis=1).astype(np.float32)
+    sky = np.where(sky > 0.25 * frame_hi, np.min(ring, axis=1).astype(np.float32), sky)
+    return sky
 
 
 def filter_bad_frames(
@@ -551,7 +568,24 @@ def _analyze_chunk(
 
     disk_peak = float(np.percentile(chunk_median, 99.5))
     disk_mask = binary_fill_holes(chunk_median > (0.08 * disk_peak))
+
+    # Mask out outer frame edges that experienced zero-padding during registration shifts
+    max_pos_dy = int(np.ceil(max(0.0, float(np.max(-shifts_xy[:, 1])))))
+    max_neg_dy = int(np.ceil(max(0.0, float(np.max(shifts_xy[:, 1])))))
+    max_pos_dx = int(np.ceil(max(0.0, float(np.max(-shifts_xy[:, 0])))))
+    max_neg_dx = int(np.ceil(max(0.0, float(np.max(shifts_xy[:, 0])))))
+    valid_overlap = np.zeros((h, w), dtype=bool)
+    vy0 = min(h - 1, max_pos_dy + 2)
+    vy1 = max(vy0 + 1, h - max_neg_dy - 2)
+    vx0 = min(w - 1, max_pos_dx + 2)
+    vx1 = max(vx0 + 1, w - max_neg_dx - 2)
+    valid_overlap[vy0:vy1, vx0:vx1] = True
+    disk_mask = disk_mask & valid_overlap
+
     limb_dist_map = distance_transform_edt(disk_mask)
+    jupiter_total_flux_adu = float(np.sum(np.clip(chunk_median[disk_mask], 0.0, None)))
+    p_cy, p_cx = center_of_mass(np.where(disk_mask, np.clip(chunk_median, 0.0, None), 0.0))
+    r_eq_px, r_pol_px = estimate_jupiter_limb_radii(disk_mask, (float(p_cx), float(p_cy)))
 
     mad = median_axis0(np.abs(residual_cube), backend=active_backend)
     sigma_raw = np.maximum(
@@ -592,7 +626,6 @@ def _analyze_chunk(
     peak_ys = peak_ys[order]
     peak_xs = peak_xs[order]
 
-    p_cy, p_cx = center_of_mass(np.where(disk_mask, np.clip(chunk_median, 0.0, None), 0.0))
     yy, xx = np.mgrid[0:h, 0:w]
     min_frames = max(3, int(round(cfg.min_duration_sec * fps)))
 
@@ -627,11 +660,19 @@ def _analyze_chunk(
         duration_frames = end_local - start_local + 1
         duration_sec = duration_frames / fps
 
-        # PSF shape on single peak frame
+        # PSF shape + monopole/dipole check on peak frame
         patch_r = 5
         y0, y1 = max(0, py - patch_r), min(h, py + patch_r + 1)
         x0, x1 = max(0, px - patch_r), min(w, px + patch_r + 1)
-        psf_sigma, center_frac = _measure_patch_psf(residual_cube[peak_t, y0:y1, x0:x1])
+        peak_small = residual_cube[peak_t, y0:y1, x0:x1]
+        psf_sigma, center_frac = _measure_patch_psf(peak_small)
+
+        # Seeing-warp dipole check: shifted surface features create equal +/- lobes; real bolides are monopoles
+        mf_small = mf_snr_cube[peak_t, y0:y1, x0:x1]
+        pos_max_mf = max(float(np.max(mf_small)), 1e-6)
+        neg_min_mf = float(np.min(mf_small))
+        neg_trough_snr = max(0.0, -neg_min_mf)
+        dipole_ratio = neg_trough_snr / pos_max_mf
 
         # Motion drift check (catches streaking satellites / moving transits)
         centroid_drift = _measure_centroid_drift(
@@ -692,10 +733,26 @@ def _analyze_chunk(
             reasons.append(
                 f"moving_object (drift={centroid_drift:.1f}px > {cfg.max_centroid_drift_px:.1f}px)"
             )
+        if dipole_ratio >= cfg.max_dipole_ratio and neg_trough_snr >= cfg.min_dipole_neg_snr:
+            reasons.append(
+                f"seeing_dipole (neg/pos={dipole_ratio:.2f}, trough=-{neg_trough_snr:.1f}σ)"
+            )
 
         active_total = int(np.sum(lc_snr >= 3.0))
         if active_total > int(cfg.max_duration_fraction * n_frames):
             reasons.append(f"recurring_defect ({active_total}/{n_frames} frames active)")
+
+        physics = estimate_bolide_physics(
+            lightcurve_adu=lc_adu,
+            start_idx=start_local,
+            end_idx=end_local,
+            fps=fps,
+            jupiter_total_flux_adu=jupiter_total_flux_adu,
+            planet_dx=float(px - p_cx),
+            planet_dy=float(py - p_cy),
+            r_eq=r_eq_px,
+            r_pol=r_pol_px,
+        )
 
         candidates.append(
             FlashCandidate(
@@ -717,8 +774,10 @@ def _analyze_chunk(
                 center_flux_fraction=center_frac,
                 limb_distance_px=limb_dist,
                 centroid_drift_px=centroid_drift,
+                dipole_ratio=dipole_ratio,
                 is_bolide=(len(reasons) == 0),
                 rejection_reasons=reasons,
+                physics=physics,
                 lightcurve_time_sec=[float(t) for t in timestamps_sec],
                 lightcurve_adu=[float(v) for v in lc_adu],
                 lightcurve_snr=[float(v) for v in lc_snr],
