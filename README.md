@@ -13,8 +13,8 @@ A fast, native-Python planetary impact-flash detector for **`.ser`** and **`.avi
 > **Real-Data Validation (June 3, 2010 Jupiter Superbolide):** Running `jupiter-flash scan --dewarp` blindly on Christopher Go's archival June 3, 2010 capture ([Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Jupiterimpact_chrisgo.theora.ogv), CC BY-SA) removed `0.47 px` of atmospheric seeing warp, confirmed **1/1 bolide with 0 false positives** (`0.73 s`, `10.4σ` aperture SNR), self-calibrated the capture's 50% detection limit to **m<sub>V</sub> = 8.7 (D<sub>min</sub> = 3.7 m)**, and estimated **|Lat| ≈ 15.1°** (within **1.0°** of the published `16.1° S` in Hueso et al. 2010, *ApJL* 721, L129), **m<sub>V</sub> ≈ +7.1**, **E<sub>kin</sub> ≈ 49 kt TNT**, and **D ≈ 6.0 m**.
 
 ## Key Features
-1. **Multi-format, constant-memory streaming (`.ser`, `.avi`, `.mp4`, `.mov`):**
-   - Native SER v3 binary reader/writer (178-byte header, 8/16-bit mono, RGB/BGR, **OpenCV Bayer CFA demosaicing** for ZWO ASI RGGB/GRBG/GBRG/BGGR color cameras, and per-frame UTC trailer timestamps).
+1. **Multi-format, constant-memory streaming (`.ser`, `.avi`, `.mp4`, `.mov`, `.ogv`, `.webm`):**
+   - Native SER v3 binary reader/writer (178-byte header, 8/16-bit mono, RGB/BGR, **OpenCV Bayer CFA demosaicing** for ZWO ASI RGGB/GRBG/GBRG/BGGR color cameras, and per-frame UTC trailer timestamps), plus sequential fallback for non-seekable `.ogv`/`.webm` containers.
    - Scans multi-GB captures in overlapping chunks (`--chunk-frames`, `--overlap-frames`) with automatic candidate deduplication across chunk boundaries.
 2. **Local drag-and-drop Web UI (`jupiter-flash ui`) + overnight batch scanning (`scan-dir`):**
    - Zero-dependency local browser dashboard (`http://127.0.0.1:8765`) for dragging in `.ser`/`.avi`/`.mp4` files, scanning multi-GB local capture folders in-place, running a 1-click synthetic night demo, watching live progress, and reviewing animated blink GIFs.
@@ -65,16 +65,16 @@ uv sync --extra mlx --extra dev
 # 1. Launch the local drag-and-drop Web UI (opens http://127.0.0.1:8765)
 uv run jupiter-flash ui
 
-# 2. Generate a realistic synthetic Jupiter capture (--bayer-rggb, --clouds, --satellite, --field-rotation)
-uv run jupiter-flash generate --output data/synthetic_jupiter.ser --frames 450 --clouds --satellite
+# 2. Generate a realistic synthetic Jupiter capture (--bayer-rggb, --clouds, --satellite, --seeing-warp, --field-rotation)
+uv run jupiter-flash generate --output data/synthetic_jupiter.ser --frames 450 --bayer-rggb --clouds --satellite
 
-# 3. Scan a single .ser or .avi recording (plots, JSON report with bolide physics, and blink GIFs)
-uv run jupiter-flash scan data/synthetic_jupiter.ser --out-dir results/single_run
+# 3. Scan a single capture (plots, JSON report, blink GIFs, auto RGB T_eff & sensitivity limits)
+uv run jupiter-flash scan data/synthetic_jupiter.ser --out-dir results/single_run --dewarp --showcase-gif
 
-# 4. Batch-scan an entire night's folder (PVOL CSV/TXT logs, blink GIFs, and standalone index.html)
-uv run jupiter-flash scan-dir data/ --out-dir results/night_report
+# 4. Batch-scan an entire night's folder (PVOL CSV/TXT logs with m_V,50%/D_min, blink GIFs, and index.html)
+uv run jupiter-flash scan-dir data/ --out-dir results/night_report --dewarp
 
-# 5. Run injection-recovery sensitivity calibration curve
+# 5. Run full multi-level synthetic injection-recovery sensitivity calibration curve
 uv run jupiter-flash calibrate --out-dir results/calibration
 
 # 6. Benchmark CPU vs. Apple Silicon MLX Metal GPU on your Mac
@@ -83,6 +83,11 @@ uv run jupiter-flash benchmark --frames 1500
 # 7. Run the full 18-test suite
 uv run pytest -v
 ```
+
+## Using the `v0.6.0` Science Features
+* **Chromatic R/G/B verification & blackbody temperature (T<sub>eff</sub>):** Runs **automatically** on any color capture (raw Bayer `.ser`, RGB/BGR `.ser`, or color `.avi`/`.mp4`/`.ogv`). Reports per-channel RGB SNRs, R–B atmospheric dispersion (`rb_dispersion_px`), and Planck T<sub>eff</sub> [K] in CLI output, `scan_report.json`, `candidates_report.png`, PVOL logs, and the Web UI. Pass `--no-chromatic` to disable.
+* **Per-capture bolide-template self-calibration (m<sub>V,50%</sub>, D<sub>min</sub>):** Runs **automatically** on every `scan` and `scan-dir` (<0.1 s), injecting canonical 0.55 s PSF bolide templates directly into the capture's real aligned residual noise cube to record 50% and 90% detection limits (`mag_limit_50`, `min_energy_kt_50`, `min_diameter_m_50`) in `pvol_monitoring_log.csv` and the Web UI. Pass `--no-sensitivity` to disable, or run `jupiter-flash calibrate` for a full multi-contrast completeness curve.
+* **Non-rigid atmospheric seeing de-warping:** Opt-in via `--dewarp` on `scan` / `scan-dir` (or the **Non-rigid seeing de-warp** checkbox in `jupiter-flash ui`). Uses strongly smoothed Farnebäck optical flow (`sigma >= 7 px`) to cancel turbulent seeing ripples along cloud belts and the limb without absorbing compact ~2 px bolides. Test it synthetically with `jupiter-flash generate --seeing-warp`.
 
 ## Contributing & Community
 See [CONTRIBUTING.md](CONTRIBUTING.md) and the **Real Telescope Capture Report** issue template if you test `jupiter-flash-detector` on real Jupiter `.ser`/`.avi` footage!
