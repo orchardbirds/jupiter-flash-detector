@@ -9,9 +9,10 @@ import tempfile
 import time
 
 from jupiter_flash.accel import mlx_available
+from jupiter_flash.batch import scan_directory
 from jupiter_flash.detector import DetectorConfig, scan_file
 from jupiter_flash.synthetic import generate_synthetic_jupiter
-from jupiter_flash.visualize import save_diagnostic_plots
+from jupiter_flash.visualize import save_candidate_blink_gifs, save_diagnostic_plots
 
 
 def _cmd_generate(args: argparse.Namespace) -> int:
@@ -23,6 +24,11 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         size=args.size,
         seed=args.seed,
         rotation_deg_per_min=args.rotation_rate,
+        field_rotation_deg=args.field_rotation,
+        inject_bolides=not args.no_bolides,
+        inject_cloud_dropout=args.clouds,
+        inject_satellite_transit=args.satellite,
+        bayer_rggb=args.bayer_rggb,
     )
     dt = time.perf_counter() - t0
     print(f"Generated synthetic Jupiter video: {out_path} ({dt:.2f}s)")
@@ -37,26 +43,31 @@ def _cmd_generate(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_scan(args: argparse.Namespace) -> int:
-    t0 = time.perf_counter()
-    cfg = DetectorConfig(
+def _build_detector_config(args: argparse.Namespace) -> DetectorConfig:
+    return DetectorConfig(
         min_confirmed_snr=args.min_snr,
         min_duration_sec=args.min_duration,
         min_limb_distance_px=args.limb_margin,
+        enable_quality_gate=not args.no_quality_gate,
         background_mode=args.bg_mode,
         rolling_window_sec=args.rolling_window,
         chunk_frames=args.chunk_frames,
         overlap_frames=args.overlap_frames,
         backend=args.backend,
     )
+
+
+def _cmd_scan(args: argparse.Namespace) -> int:
+    t0 = time.perf_counter()
+    cfg = _build_detector_config(args)
     result = scan_file(args.input, config=cfg, default_fps=args.fps, max_frames=args.max_frames)
     dt = time.perf_counter() - t0
     throughput = result.num_frames / max(dt, 1e-6)
 
     print(
-        f"Scanned {args.input} ({result.num_frames} frames @ {result.fps:.1f} fps) "
-        f"in {dt:.2f}s ({throughput:.0f} frames/s | backend={result.backend_used}, "
-        f"bg={result.background_mode}, chunks={result.num_chunks})"
+        f"Scanned {args.input} ({result.frames_analyzed}/{result.num_frames} frames @ {result.fps:.1f} fps, "
+        f"dropped={result.frames_dropped_quality}) in {dt:.2f}s ({throughput:.0f} frames/s | "
+        f"backend={result.backend_used}, bg={result.background_mode}, chunks={result.num_chunks})"
     )
     print(
         f"Summary: {len(result.confirmed_bolides)} confirmed bolide candidate(s), "
@@ -69,7 +80,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             f"  #{c.candidate_id} [{status}] t={c.peak_time_sec:5.2f}s (f={c.peak_frame:4d}) | "
             f"pos=({c.planet_dx:+5.1f}, {c.planet_dy:+5.1f}) | "
             f"MF_SNR={c.peak_mf_snr:5.1f}σ | dur={c.duration_frames:2d}f ({c.duration_sec:.2f}s) | "
-            f"PSF_σ={c.psf_sigma_px:.2f}px | limb={c.limb_distance_px:.1f}px"
+            f"PSF_σ={c.psf_sigma_px:.2f}px | drift={c.centroid_drift_px:.1f}px | limb={c.limb_distance_px:.1f}px"
         )
         if c.rejection_reasons:
             print(f"       reasons: {', '.join(c.rejection_reasons)}")
@@ -82,6 +93,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             {
                 "input": str(args.input),
                 "num_frames": result.num_frames,
+                "frames_analyzed": result.frames_analyzed,
+                "frames_dropped_quality": result.frames_dropped_quality,
                 "fps": result.fps,
                 "backend": result.backend_used,
                 "background_mode": result.background_mode,
@@ -96,9 +109,40 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         )
     )
     plots = save_diagnostic_plots(result, out_dir)
+    gifs = save_candidate_blink_gifs(result, out_dir, include_rejected=args.gif_all)
     print(f"Saved report: {report_json}")
     for p in plots:
         print(f"Saved plot:   {p}")
+    for cid, gp in gifs.items():
+        print(f"Saved blink:  {gp} (candidate #{cid})")
+    return 0
+
+
+def _cmd_scan_dir(args: argparse.Namespace) -> int:
+    t0 = time.perf_counter()
+    cfg = _build_detector_config(args)
+    summary = scan_directory(
+        args.input_dir,
+        args.out_dir,
+        config=cfg,
+        default_fps=args.fps,
+        resume=not args.no_resume,
+        gif_include_rejected=args.gif_all,
+    )
+    dt = time.perf_counter() - t0
+    print(
+        f"Batch scanned {summary.files_total} video(s) "
+        f"({summary.files_scanned_now} newly scanned, {summary.files_resumed} resumed) in {dt:.2f}s"
+    )
+    print(
+        f"Net monitored time: {summary.total_monitored_sec:.1f}s "
+        f"({summary.total_monitored_sec / 60.0:.2f} min) | "
+        f"Confirmed bolides: {summary.total_confirmed_bolides} | "
+        f"Rejected artifacts: {summary.total_rejected_candidates}"
+    )
+    print(f"PVOL CSV log:  {summary.pvol_csv_path}")
+    print(f"PVOL TXT log:  {summary.pvol_txt_path}")
+    print(f"HTML report:   {summary.html_report_path}")
     return 0
 
 
@@ -129,7 +173,6 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
                 chunk_frames=args.chunk_frames,
                 background_mode="rolling",
             )
-            # Warm up Metal shaders on first MLX pass if requested
             if b == "mlx":
                 scan_file(ser_path, config=cfg, max_frames=min(120, args.frames))
 
@@ -149,6 +192,21 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_scan_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--out-dir", default="results")
+    p.add_argument("--fps", type=float, default=30.0, help="Fallback FPS if container has none")
+    p.add_argument("--min-snr", type=float, default=6.0)
+    p.add_argument("--min-duration", type=float, default=0.12)
+    p.add_argument("--limb-margin", type=float, default=5.0)
+    p.add_argument("--no-quality-gate", action="store_true", help="Disable cloud/seeing frame filter")
+    p.add_argument("--bg-mode", choices=["rolling", "global"], default="rolling")
+    p.add_argument("--rolling-window", type=float, default=5.0)
+    p.add_argument("--chunk-frames", type=int, default=900)
+    p.add_argument("--overlap-frames", type=int, default=60)
+    p.add_argument("--backend", choices=["auto", "mlx", "cpu"], default="auto")
+    p.add_argument("--gif-all", action="store_true", help="Export blink GIFs for rejected candidates too")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="jupiter-flash",
@@ -162,28 +220,28 @@ def main() -> int:
     p_gen.add_argument("--fps", type=float, default=30.0)
     p_gen.add_argument("--size", type=int, default=256)
     p_gen.add_argument("--seed", type=int, default=42)
-    p_gen.add_argument(
-        "--rotation-rate",
-        type=float,
-        default=0.605,
-        help="Jupiter rotation rate in deg/min (true System III is ~0.605 deg/min)",
-    )
+    p_gen.add_argument("--rotation-rate", type=float, default=0.605)
+    p_gen.add_argument("--field-rotation", type=float, default=0.0)
+    p_gen.add_argument("--no-bolides", action="store_true", help="Generate a null-detection capture")
+    p_gen.add_argument("--clouds", action="store_true", help="Inject cloud blackout + seeing blowout")
+    p_gen.add_argument("--satellite", action="store_true", help="Inject moving satellite transit trap")
+    p_gen.add_argument("--bayer-rggb", action="store_true", help="Write raw Bayer RGGB color SER")
     p_gen.set_defaults(func=_cmd_generate)
 
-    p_scan = sub.add_parser("scan", help="Scan a .ser or .avi/.mp4 planetary video for impact flashes")
+    p_scan = sub.add_parser("scan", help="Scan a single .ser or .avi/.mp4 planetary video")
     p_scan.add_argument("input", help="Path to .ser, .avi, .mp4, or .mov video file")
-    p_scan.add_argument("--out-dir", default="results")
-    p_scan.add_argument("--fps", type=float, default=30.0, help="Fallback FPS if container has none")
     p_scan.add_argument("--max-frames", type=int, default=None)
-    p_scan.add_argument("--min-snr", type=float, default=6.0)
-    p_scan.add_argument("--min-duration", type=float, default=0.12)
-    p_scan.add_argument("--limb-margin", type=float, default=5.0)
-    p_scan.add_argument("--bg-mode", choices=["rolling", "global"], default="rolling")
-    p_scan.add_argument("--rolling-window", type=float, default=5.0)
-    p_scan.add_argument("--chunk-frames", type=int, default=900)
-    p_scan.add_argument("--overlap-frames", type=int, default=60)
-    p_scan.add_argument("--backend", choices=["auto", "mlx", "cpu"], default="auto")
+    _add_scan_options(p_scan)
     p_scan.set_defaults(func=_cmd_scan)
+
+    p_dir = sub.add_parser(
+        "scan-dir",
+        help="Batch-scan a directory of captures with blink GIFs, PVOL logs, and HTML night report",
+    )
+    p_dir.add_argument("input_dir", help="Directory containing .ser/.avi/.mp4 recordings")
+    p_dir.add_argument("--no-resume", action="store_true", help="Re-scan all files ignoring cache")
+    _add_scan_options(p_dir)
+    p_dir.set_defaults(func=_cmd_scan_dir)
 
     p_bench = sub.add_parser("benchmark", help="Benchmark CPU vs Apple Silicon MLX GPU speed")
     p_bench.add_argument("--frames", type=int, default=1500)

@@ -1,25 +1,28 @@
 """Chunked streaming video readers for .ser and .avi/.mp4 planetary recordings.
 
 Allows scanning arbitrarily large multi-GB lucky-imaging captures in constant memory
-by reading fixed-size frame slices directly from disk.
+by reading fixed-size frame slices directly from disk, preserving UTC observation
+metadata for DeTeCt/PVOL monitoring logs.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Optional
 
 import cv2
 import numpy as np
-from scipy.ndimage import uniform_filter
 
 from jupiter_flash.ser import (
     BAYER_IDS,
     COLOR_BGR,
     SER_HEADER_SIZE,
     SerHeader,
+    demosaic_bayer_to_luminance,
     read_ser_header,
+    ticks_to_datetime,
 )
 
 _TICKS_PER_SECOND = 10_000_000
@@ -34,6 +37,11 @@ class VideoMetadata:
     num_frames: int
     fps: float
     pixel_depth: int
+    start_time_utc: Optional[datetime] = None
+    end_time_utc: Optional[datetime] = None
+    observer: str = ""
+    instrument: str = ""
+    telescope: str = ""
 
 
 class VideoStream:
@@ -88,7 +96,7 @@ class VideoStream:
 
 
 class SerStream(VideoStream):
-    """Constant-memory seek-based reader for standard SER v3 files."""
+    """Constant-memory seek-based reader for standard SER v3 files (with Bayer demosaicing)."""
 
     def __init__(self, path: str | Path, *, default_fps: float = 30.0) -> None:
         self.path = Path(path)
@@ -99,6 +107,9 @@ class SerStream(VideoStream):
             self._dtype = np.dtype("u1")
         else:
             self._dtype = np.dtype("<u2" if self.header.little_endian != 0 else ">u2")
+
+        start_utc = ticks_to_datetime(self.header.date_time_utc)
+        end_utc: Optional[datetime] = None
 
         file_size = self.path.stat().st_size
         trailer_offset = SER_HEADER_SIZE + self.header.frame_count * self.header.frame_bytes
@@ -112,6 +123,12 @@ class SerStream(VideoStream):
                 diffs = np.diff(self._timestamps_sec)
                 pos = diffs[diffs > 0]
                 fps = float(1.0 / np.median(pos)) if len(pos) > 0 else default_fps
+                t0 = ticks_to_datetime(int(raw_ticks[0]))
+                t1 = ticks_to_datetime(int(raw_ticks[-1]))
+                if t0 is not None:
+                    start_utc = t0
+                if t1 is not None:
+                    end_utc = t1
             else:
                 self._timestamps_sec = (
                     np.arange(self.header.frame_count, dtype=np.float64) / default_fps
@@ -123,6 +140,11 @@ class SerStream(VideoStream):
             )
             fps = default_fps
 
+        if end_utc is None and start_utc is not None and len(self._timestamps_sec) > 0:
+            from datetime import timedelta
+
+            end_utc = start_utc + timedelta(seconds=float(self._timestamps_sec[-1]))
+
         self.metadata = VideoMetadata(
             path=self.path,
             format="ser",
@@ -131,6 +153,11 @@ class SerStream(VideoStream):
             num_frames=self.header.frame_count,
             fps=fps,
             pixel_depth=self.header.pixel_depth,
+            start_time_utc=start_utc,
+            end_time_utc=end_utc,
+            observer=self.header.observer,
+            instrument=self.header.instrument,
+            telescope=self.header.telescope,
         )
 
     def read_chunk(self, start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
@@ -155,9 +182,11 @@ class SerStream(VideoStream):
             else:
                 frames = 0.299 * raw[..., 0] + 0.587 * raw[..., 1] + 0.114 * raw[..., 2]
         else:
-            frames = raw.reshape((count, self.header.height, self.header.width)).astype(np.float32)
+            reshaped = raw.reshape((count, self.header.height, self.header.width))
             if self.header.color_id in BAYER_IDS:
-                frames = uniform_filter(frames, size=(1, 2, 2))
+                frames = demosaic_bayer_to_luminance(reshaped, self.header.color_id)
+            else:
+                frames = reshaped.astype(np.float32)
 
         return frames, self._timestamps_sec[start:end].copy()
 
@@ -182,6 +211,13 @@ class CvVideoStream(VideoStream):
         if not np.isfinite(fps) or fps <= 0.1:
             fps = default_fps
 
+        # Fallback start/end UTC from file mtime if container doesn't carry capture UTC
+        mtime_utc = datetime.fromtimestamp(self.path.stat().st_mtime, tz=timezone.utc)
+        from datetime import timedelta
+
+        duration_sec = max(num_frames - 1, 0) / fps if fps > 0 else 0.0
+        start_utc = mtime_utc - timedelta(seconds=duration_sec)
+
         self.metadata = VideoMetadata(
             path=self.path,
             format=self.path.suffix.lstrip(".").lower() or "avi",
@@ -190,6 +226,8 @@ class CvVideoStream(VideoStream):
             num_frames=num_frames,
             fps=fps,
             pixel_depth=8,
+            start_time_utc=start_utc,
+            end_time_utc=mtime_utc,
         )
 
     def read_chunk(self, start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
@@ -209,7 +247,6 @@ class CvVideoStream(VideoStream):
             if not ok or frame is None:
                 break
             if frame.ndim == 3:
-                # OpenCV returns BGR -> convert to float32 luminance
                 gray = (
                     0.114 * frame[..., 0].astype(np.float32)
                     + 0.587 * frame[..., 1].astype(np.float32)
@@ -262,7 +299,6 @@ def write_avi(
     else:
         u8 = np.clip(np.round(frames), 0, 255).astype(np.uint8)
 
-    # Try lossless FFV1 or raw uncompressed codecs first, fallback to MJPG
     writer = None
     for fourcc_str in ("FFV1", "HFYU", "RAW ", "MJPG"):
         fourcc = cv2.VideoWriter_fourcc(*fourcc_str)

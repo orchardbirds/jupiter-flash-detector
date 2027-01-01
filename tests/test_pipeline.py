@@ -1,14 +1,18 @@
-"""End-to-end tests for SER/AVI I/O, chunked streaming, rolling background, and MLX/CPU backends."""
+"""End-to-end tests for SER/AVI/Bayer I/O, quality gate, motion filter, batch scanning, and MLX/CPU."""
 
 from __future__ import annotations
 
+import csv
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
 from jupiter_flash.accel import mlx_available, resolve_backend
+from jupiter_flash.batch import scan_directory
 from jupiter_flash.detector import DetectorConfig, scan_file, scan_video
-from jupiter_flash.ser import SER_HEADER_SIZE, read_ser, read_ser_header, write_ser
+from jupiter_flash.ser import COLOR_BAYER_RGGB, SER_HEADER_SIZE, read_ser, read_ser_header, write_ser
 from jupiter_flash.synthetic import generate_synthetic_jupiter
 
 
@@ -17,7 +21,7 @@ def _assert_matches_truth(result, events) -> None:
     confirmed = result.confirmed_bolides
     assert len(confirmed) == len(true_events), (
         f"Expected {len(true_events)} confirmed bolides, got {len(confirmed)}: "
-        f"{[(c.planet_dx, c.planet_dy, c.peak_frame, c.is_bolide, c.rejection_reasons) for c in result.candidates]}"
+        f"{[(c.planet_dx, c.planet_dy, c.peak_frame, c.is_bolide, c.centroid_drift_px, c.rejection_reasons) for c in result.candidates]}"
     )
     for ev in true_events:
         matched = [
@@ -27,7 +31,8 @@ def _assert_matches_truth(result, events) -> None:
             and abs(c.peak_frame - ev.peak_frame) <= 6
         ]
         assert len(matched) == 1, f"True bolide {ev.name} not accurately matched in {confirmed}"
-    assert len(result.rejected_candidates) >= 2
+    if any(not e.expected_detected for e in events):
+        assert len(result.rejected_candidates) >= 2
 
 
 def test_ser_roundtrip_16bit_with_timestamps(tmp_path: Path) -> None:
@@ -50,6 +55,7 @@ def test_ser_roundtrip_16bit_with_timestamps(tmp_path: Path) -> None:
     assert np.array_equal(video.frames, frames)
     assert np.isclose(video.fps, 25.0, atol=1e-3)
     assert np.isclose(video.timestamps_sec[-1], 11.0 / 25.0, atol=1e-4)
+    assert video.start_time_utc is not None
 
 
 def test_synthetic_jupiter_ser_bolide_recall_and_fp_rejection(tmp_path: Path) -> None:
@@ -78,6 +84,72 @@ def test_avi_format_streaming_scan(tmp_path: Path) -> None:
     _assert_matches_truth(result, events)
 
 
+def test_bayer_rggb_color_camera_demosaicing_and_scan(tmp_path: Path) -> None:
+    ser_path, events = generate_synthetic_jupiter(
+        tmp_path / "jupiter_bayer_rggb.ser",
+        num_frames=450,
+        fps=30.0,
+        size=256,
+        seed=42,
+        bayer_rggb=True,
+    )
+    header = read_ser_header(ser_path)
+    assert header.color_id == COLOR_BAYER_RGGB
+    result = scan_file(ser_path)
+    _assert_matches_truth(result, events)
+
+
+def test_quality_gate_drops_clouds_and_seeing_blowouts(tmp_path: Path) -> None:
+    ser_path, events = generate_synthetic_jupiter(
+        tmp_path / "jupiter_clouds.ser",
+        num_frames=450,
+        fps=30.0,
+        size=256,
+        seed=42,
+        inject_cloud_dropout=True,
+    )
+    result = scan_file(ser_path)
+    # 15 cloud blackout frames + 10 severe seeing blowout frames should be dropped cleanly
+    assert result.frames_dropped_quality >= 20
+    assert result.frames_analyzed == result.num_frames - result.frames_dropped_quality
+    _assert_matches_truth(result, events)
+
+
+def test_moving_satellite_transit_rejected(tmp_path: Path) -> None:
+    ser_path, events = generate_synthetic_jupiter(
+        tmp_path / "jupiter_satellite.ser",
+        num_frames=450,
+        fps=30.0,
+        size=256,
+        seed=42,
+        inject_satellite_transit=True,
+    )
+    result = scan_file(ser_path)
+    _assert_matches_truth(result, events)
+    # Confirm at least one candidate near the satellite track was explicitly rejected
+    sat = [e for e in events if e.kind == "satellite_transit"][0]
+    sat_rejected = [
+        c
+        for c in result.rejected_candidates
+        if abs(c.peak_frame - sat.peak_frame) <= 12
+        and np.hypot(c.planet_dx - sat.planet_dx, c.planet_dy - sat.planet_dy) < 15.0
+    ]
+    assert len(sat_rejected) >= 1
+
+
+def test_alt_az_field_rotation_handled(tmp_path: Path) -> None:
+    ser_path, events = generate_synthetic_jupiter(
+        tmp_path / "jupiter_field_rot.ser",
+        num_frames=450,
+        fps=30.0,
+        size=256,
+        seed=42,
+        field_rotation_deg=4.0,
+    )
+    result = scan_file(ser_path)
+    _assert_matches_truth(result, events)
+
+
 def test_chunked_streaming_across_boundaries(tmp_path: Path) -> None:
     ser_path, events = generate_synthetic_jupiter(
         tmp_path / "jupiter_chunked.ser",
@@ -86,7 +158,6 @@ def test_chunked_streaming_across_boundaries(tmp_path: Path) -> None:
         size=256,
         seed=42,
     )
-    # Small chunks force both overlap merging and multi-chunk scanning
     cfg = DetectorConfig(chunk_frames=210, overlap_frames=60, background_mode="rolling")
     result = scan_file(ser_path, config=cfg)
     assert result.num_chunks >= 3
@@ -94,8 +165,6 @@ def test_chunked_streaming_across_boundaries(tmp_path: Path) -> None:
 
 
 def test_rolling_background_handles_heavy_jupiter_rotation(tmp_path: Path) -> None:
-    # Simulate 6 degrees of Jupiter rotation (~10 minutes of real planetary rotation!)
-    # compressed into a 20-second (600-frame) clip to stress-test rotation immunity.
     ser_path, events = generate_synthetic_jupiter(
         tmp_path / "jupiter_rotating.ser",
         num_frames=600,
@@ -104,19 +173,88 @@ def test_rolling_background_handles_heavy_jupiter_rotation(tmp_path: Path) -> No
         seed=101,
         rotation_deg_per_min=18.0,
     )
-    cfg_rolling = DetectorConfig(background_mode="rolling", rolling_window_sec=4.0, rolling_step_sec=1.0)
+    cfg_rolling = DetectorConfig(
+        background_mode="rolling", rolling_window_sec=4.0, rolling_step_sec=1.0
+    )
     cfg_global = DetectorConfig(background_mode="global")
 
     res_rolling = scan_file(ser_path, config=cfg_rolling)
     res_global = scan_file(ser_path, config=cfg_global)
 
-    # Rolling background must cleanly suppress rotation and recover exact bolides
     _assert_matches_truth(res_rolling, events)
-
-    # Rolling background residual energy across Jupiter's disk must be strictly lower than global median
     rms_rolling = float(np.sqrt(np.mean(res_rolling.max_minus_median[res_rolling.disk_mask] ** 2)))
     rms_global = float(np.sqrt(np.mean(res_global.max_minus_median[res_global.disk_mask] ** 2)))
     assert rms_rolling < rms_global
+
+
+def test_batch_scan_dir_blink_gifs_pvol_logs_and_resume(tmp_path: Path) -> None:
+    night_dir = tmp_path / "night_captures"
+    out_dir = tmp_path / "night_results"
+    t0 = datetime(2027, 1, 1, 3, 15, 0, tzinfo=timezone.utc)
+
+    # Video 1: 2 bolides present
+    generate_synthetic_jupiter(
+        night_dir / "01_jupiter_impact.ser",
+        num_frames=450,
+        fps=30.0,
+        size=256,
+        seed=42,
+        start_time_utc=t0,
+        save_manifest=False,
+    )
+    # Video 2: Null-detection capture (0 bolides, still counts toward monitored time!)
+    generate_synthetic_jupiter(
+        night_dir / "02_jupiter_clear.ser",
+        num_frames=300,
+        fps=30.0,
+        size=256,
+        seed=99,
+        inject_bolides=False,
+        start_time_utc=t0 + timedelta(minutes=2),
+        save_manifest=False,
+    )
+
+    summary = scan_directory(night_dir, out_dir)
+    assert summary.files_total == 2
+    assert summary.files_scanned_now == 2
+    assert summary.files_resumed == 0
+    assert summary.total_confirmed_bolides == 2
+    assert summary.total_monitored_sec >= 24.0  # 15s + 10s monitored
+
+    # Verify PVOL CSV & TXT logs and HTML report exist and contain expected rows
+    csv_path = Path(summary.pvol_csv_path)
+    txt_path = Path(summary.pvol_txt_path)
+    html_path = Path(summary.html_report_path)
+    assert csv_path.exists()
+    assert txt_path.exists()
+    assert html_path.exists()
+
+    with csv_path.open(encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 2
+    assert int(rows[0]["confirmed_bolides"]) == 2
+    assert int(rows[1]["confirmed_bolides"]) == 0
+    assert rows[0]["utc_start"].startswith("2027-01-01T03:15:00")
+
+    html_text = html_path.read_text(encoding="utf-8")
+    assert "01_jupiter_impact.ser" in html_text
+    assert "02_jupiter_clear.ser" in html_text
+
+    # Verify animated blink GIFs were created and are valid multi-frame GIFs
+    hit_entry = summary.entries[0]
+    assert len(hit_entry.blink_gifs_rel) == 2
+    for gif_rel in hit_entry.blink_gifs_rel.values():
+        gif_abs = out_dir / gif_rel
+        assert gif_abs.exists()
+        with Image.open(gif_abs) as im:
+            assert im.format == "GIF"
+            assert getattr(im, "n_frames", 1) >= 15
+
+    # Verify instant resume skips unchanged files
+    resumed = scan_directory(night_dir, out_dir, resume=True)
+    assert resumed.files_total == 2
+    assert resumed.files_scanned_now == 0
+    assert resumed.files_resumed == 2
 
 
 def test_backend_resolution_and_optional_mlx_parity(tmp_path: Path) -> None:

@@ -2,14 +2,18 @@
 
 Supports:
 - Constant-memory overlapping chunk streaming for multi-GB .ser and .avi recordings
-- Rolling anchor-median temporal background subtraction to remove Jupiter's axial rotation
+- Automatic bad-frame quality gate (drops cloud blackouts, dropped frames, severe seeing blowouts)
+- Rolling anchor-median temporal background subtraction (handles Jupiter rotation & alt-az field rotation)
 - Apple Silicon MLX Metal GPU acceleration with automatic CPU fallback
-- Physics-based false-positive rejection (sensor hot pixels, cosmic rays, limb scintillation)
+- Physics-based false-positive rejection (sensor hot pixels, cosmic rays, limb scintillation,
+  and moving objects / satellite streaks)
+- Compact blink-cutout capture for side-by-side animated verification GIFs
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -46,10 +50,15 @@ class DetectorConfig:
     min_limb_distance_px: float = 5.0
     max_sensor_defect_snr: float = 15.0
     max_raw_to_mf_snr_ratio: float = 1.8
+    max_centroid_drift_px: float = 3.5  # Rejects streaking satellites / moving transits
     psf_match_sigma_px: float = 1.4
     temporal_match_sigma_frames: float = 1.5
     peak_separation_px: int = 11
     aperture_radius_px: float = 3.0
+    # Bad-frame quality gate (clouds, dropped frames, severe seeing blowouts)
+    enable_quality_gate: bool = True
+    min_flux_fraction: float = 0.45
+    min_sharpness_fraction: float = 0.65
     # Rolling background settings (removes Jupiter's rotation over multi-minute captures)
     background_mode: str = "rolling"  # "rolling" | "global"
     rolling_window_sec: float = 5.0
@@ -79,19 +88,31 @@ class FlashCandidate:
     psf_sigma_px: float
     center_flux_fraction: float
     limb_distance_px: float
+    centroid_drift_px: float
     is_bolide: bool
     rejection_reasons: list[str]
     lightcurve_time_sec: list[float]
     lightcurve_adu: list[float]
     lightcurve_snr: list[float]
-    peak_patch: np.ndarray  # small (29, 29) residual cutout for plotting without keeping full cube
+    peak_patch: np.ndarray  # (29, 29) peak residual cutout
+    blink_aligned: np.ndarray  # (K, 29, 29) aligned Jupiter cutouts around flash
+    blink_residual: np.ndarray  # (K, 29, 29) residual cutouts around flash
+    blink_frames: list[int]  # original video frame indices for each blink frame
+    blink_times_sec: list[float]  # timestamps for each blink frame
 
     def to_summary_dict(self) -> dict:
         d = asdict(self)
-        d.pop("lightcurve_time_sec", None)
-        d.pop("lightcurve_adu", None)
-        d.pop("lightcurve_snr", None)
-        d.pop("peak_patch", None)
+        for key in (
+            "lightcurve_time_sec",
+            "lightcurve_adu",
+            "lightcurve_snr",
+            "peak_patch",
+            "blink_aligned",
+            "blink_residual",
+            "blink_frames",
+            "blink_times_sec",
+        ):
+            d.pop(key, None)
         return d
 
 
@@ -99,6 +120,8 @@ class FlashCandidate:
 class ScanResult:
     fps: float
     num_frames: int
+    frames_analyzed: int
+    frames_dropped_quality: int
     backend_used: str
     background_mode: str
     num_chunks: int
@@ -108,6 +131,11 @@ class ScanResult:
     max_mf_snr_map: np.ndarray  # (H, W) max 3D matched-filter SNR map
     disk_mask: np.ndarray  # (H, W) bool
     candidates: list[FlashCandidate]
+    start_time_utc: Optional[datetime] = None
+    end_time_utc: Optional[datetime] = None
+    observer: str = ""
+    instrument: str = ""
+    telescope: str = ""
 
     @property
     def confirmed_bolides(self) -> list[FlashCandidate]:
@@ -116,6 +144,10 @@ class ScanResult:
     @property
     def rejected_candidates(self) -> list[FlashCandidate]:
         return [c for c in self.candidates if not c.is_bolide]
+
+    @property
+    def monitored_duration_sec(self) -> float:
+        return self.frames_analyzed / max(self.fps, 1e-6)
 
 
 def _estimate_sky_backgrounds(frames: np.ndarray, border: int = 12) -> np.ndarray:
@@ -131,14 +163,63 @@ def _estimate_sky_backgrounds(frames: np.ndarray, border: int = 12) -> np.ndarra
     return np.median(ring, axis=1).astype(np.float32)
 
 
+def filter_bad_frames(
+    frames: np.ndarray,
+    *,
+    min_flux_fraction: float = 0.45,
+    min_sharpness_fraction: float = 0.45,
+) -> np.ndarray:
+    """Return boolean mask of valid frames, rejecting clouds, blank frames, and seeing blowouts."""
+    n = len(frames)
+    if n < 10:
+        return np.ones(n, dtype=bool)
+
+    bgs = _estimate_sky_backgrounds(frames)
+    sub = np.clip(frames - bgs[:, None, None], 0.0, None)
+
+    # 1. Total excess planetary flux (catches clouds and dropped/blank frames)
+    flux = np.sum(sub, axis=(1, 2), dtype=np.float64)
+    med_flux = float(np.median(flux))
+    if med_flux <= 1.0:
+        return np.ones(n, dtype=bool)
+    flux_ok = flux >= (min_flux_fraction * med_flux)
+
+    # 2. Flux-normalized Tenengrad (squared gradient) sharpness on 2x2 binned frames.
+    # 2x2 binning cancels single-pixel shot/read noise so seeing blowouts stand out sharply.
+    h2 = (sub.shape[1] // 2) * 2
+    w2 = (sub.shape[2] // 2) * 2
+    b2 = 0.25 * (
+        sub[:, 0:h2:2, 0:w2:2]
+        + sub[:, 0:h2:2, 1:w2:2]
+        + sub[:, 1:h2:2, 0:w2:2]
+        + sub[:, 1:h2:2, 1:w2:2]
+    )
+    gy = b2[:, 2:, 1:-1] - b2[:, :-2, 1:-1]
+    gx = b2[:, 1:-1, 2:] - b2[:, 1:-1, :-2]
+    grad_energy = np.sum(gy * gy + gx * gx, axis=(1, 2), dtype=np.float64)
+    # Normalize by mean squared disk brightness (flux^2) -> pure spatial sharpness metric
+    sharp_raw = grad_energy / np.maximum(flux * flux, 1.0)
+
+    good_flux_sharp = sharp_raw[flux_ok]
+    if len(good_flux_sharp) < 5:
+        return flux_ok
+
+    med_sharp = float(np.median(good_flux_sharp))
+    sharp_ok = sharp_raw >= (min_sharpness_fraction * med_sharp)
+
+    valid = flux_ok & sharp_ok
+    # Safety valve: never drop more than 80% of frames if a video is uniformly soft
+    if int(np.sum(valid)) < max(10, int(0.2 * n)):
+        return flux_ok if int(np.sum(flux_ok)) >= 10 else np.ones(n, dtype=bool)
+    return valid
+
+
 def _compute_sensor_defect_snr_map(sample_frames: np.ndarray) -> np.ndarray:
     """Identify persistent camera hot pixels in raw unaligned sensor coordinates."""
     raw_median = np.median(sample_frames, axis=0)
     raw_local_bg = median_filter(raw_median, size=3)
     diff = raw_median - raw_local_bg
 
-    # Scale by max(disk MAD, 1% of local brightness) so smooth cloud-belt curvature
-    # stays <1σ while true single-pixel sensor defects still stand out at >25σ.
     sky = float(np.percentile(raw_median, 20))
     peak = float(np.percentile(raw_median, 99.5))
     disk = raw_median > (sky + 0.1 * max(peak - sky, 1.0))
@@ -154,18 +235,11 @@ def align_planet_frames(
     reference_template: Optional[np.ndarray] = None,
     backend: str = "auto",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Register Jupiter to frame center with coarse centroid + sub-pixel FFT refinement.
-
-    Returns:
-        aligned: (N, H, W) float32 background-subtracted & aligned frames
-        shifts_xy: (N, 2) measured (dx, dy) planet displacement from frame center in raw frames
-        ref_template: (H, W) float32 reference image used for alignment
-    """
+    """Register Jupiter to frame center with vectorized centroid + sub-pixel FFT refinement."""
     n_frames, h, w = frames.shape
     target_cy = (h - 1) / 2.0
     target_cx = (w - 1) / 2.0
 
-    # Pass 1: Background subtraction + vectorized coarse centroiding
     bgs = _estimate_sky_backgrounds(frames)
     sub_frames = frames - bgs[:, None, None]
     centroids_yx = vectorized_planet_centroids(sub_frames, backend=backend)
@@ -175,19 +249,16 @@ def align_planet_frames(
 
     coarse = shift_frames_batch(sub_frames, coarse_shifts_dy_dx, order=1, backend=backend)
 
-    # Use provided global reference template (for multi-chunk consistency) or build one
     ref_template = (
         reference_template.astype(np.float32)
         if reference_template is not None
         else median_axis0(coarse, backend=backend)
     )
 
-    # Pass 2: Batched sub-pixel FFT refinement + bicubic shift
     fine_delta_dy_dx = fft_subpixel_shifts_batch(ref_template, coarse, backend=backend)
     total_dy_dx = coarse_shifts_dy_dx + fine_delta_dy_dx
     aligned = shift_frames_batch(sub_frames, total_dy_dx, order=3, backend=backend)
 
-    # Global transparency/flux normalization across the illuminated disk
     sample_idx = np.unique(np.linspace(0, n_frames - 1, min(61, n_frames), dtype=int))
     median_img = median_axis0(aligned[sample_idx], backend=backend)
     bright_mask = median_img > (0.25 * float(np.percentile(median_img, 99.5)))
@@ -199,7 +270,6 @@ def align_planet_frames(
         scales[valid] = (ref_flux / frame_fluxes[valid]).astype(np.float32)
         aligned *= scales[:, None, None]
 
-    # Return raw planet displacement (dx, dy) = opposite of shift applied to center it
     shifts_xy = np.stack([-total_dy_dx[:, 1], -total_dy_dx[:, 0]], axis=1)
     return aligned, shifts_xy, ref_template
 
@@ -213,16 +283,7 @@ def compute_background_residuals(
     step_sec: float = 1.5,
     backend: str = "auto",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Subtract static or rolling temporal background to produce residual cube (N, H, W).
-
-    Rolling mode uses strided local temporal medians (over `window_sec`) linearly interpolated
-    between anchors spaced by `step_sec`. This removes Jupiter's smooth axial rotation across
-    multi-minute captures while remaining immune to bolide flashes (<40% of window) and cosmic rays.
-
-    Returns:
-        residual_cube: (N, H, W) float32
-        chunk_median: (H, W) float32 representative Jupiter disk image for this chunk
-    """
+    """Subtract static or rolling temporal background to produce residual cube (N, H, W)."""
     n_frames = aligned.shape[0]
     window_frames = max(15, int(round(window_sec * fps)))
     if mode != "rolling" or n_frames <= int(1.25 * window_frames):
@@ -238,7 +299,6 @@ def compute_background_residuals(
     anchor_bgs = np.empty((len(anchors), aligned.shape[1], aligned.shape[2]), dtype=np.float32)
     anchor_times = np.empty(len(anchors), dtype=np.float32)
     for k, a in enumerate(anchors):
-        # Clamp window length near boundaries so every anchor spans a full `window_frames`
         lo = max(0, min(a - half_w, n_frames - window_frames))
         hi = min(n_frames, lo + window_frames)
         anchor_bgs[k] = median_axis0(aligned[lo:hi], backend=backend)
@@ -246,7 +306,6 @@ def compute_background_residuals(
 
     chunk_median = np.median(anchor_bgs, axis=0).astype(np.float32)
 
-    # Deduplicate any identical clamped edge anchors while preserving >=2 distinct midpoints
     uniq_idx = [0]
     for k in range(1, len(anchors)):
         if anchor_times[k] > anchor_times[uniq_idx[-1]] + 1e-3:
@@ -257,8 +316,6 @@ def compute_background_residuals(
     if len(anchor_times) == 1:
         return (aligned - anchor_bgs[0][None, :, :]).astype(np.float32), chunk_median
 
-    # Piecewise linear interpolation between true window midpoints + linear edge extrapolation
-    # so Jupiter's smooth axial rotation is tracked accurately even at frame 0 and frame N-1.
     residual = np.empty_like(aligned, dtype=np.float32)
     t_all = np.arange(n_frames, dtype=np.float32)
     seg_idx = np.clip(
@@ -307,7 +364,7 @@ def _measure_patch_psf(patch: np.ndarray) -> tuple[float, float]:
     return sigma, center_frac
 
 
-def _measure_duration(snr_curve: np.ndarray, peak_idx: int, thresh: float = 2.5) -> tuple[int, int]:
+def _measure_duration(snr_curve: np.ndarray, peak_idx: int, thresh: float = 2.0) -> tuple[int, int]:
     """Find contiguous [start, end] frame interval around peak_idx where SNR >= thresh."""
     n = len(snr_curve)
     start = peak_idx
@@ -331,6 +388,113 @@ def _measure_duration(snr_curve: np.ndarray, peak_idx: int, thresh: float = 2.5)
     return start, end
 
 
+def _measure_centroid_drift(
+    mf_snr_cube: np.ndarray,
+    py: int,
+    px: int,
+    peak_t: int,
+    start_t: int,
+    end_t: int,
+    *,
+    search_radius: int = 8,
+    max_step_px: float = 2.5,
+) -> float:
+    """Measure spatial drift (px) by tracking the source continuously outward from peak_t.
+
+    Stationary atmospheric bolide flashes stay anchored near (px, py) with drift < 1.5 px,
+    whereas satellites, aircraft, or fast moving transits sweep linearly across pixels.
+    Continuous frame-to-frame step gating prevents jumping to distant noise peaks.
+    """
+    n, h, w = mf_snr_cube.shape
+    y0, y1 = max(0, py - search_radius), min(h, py + search_radius + 1)
+    x0, x1 = max(0, px - search_radius), min(w, px + search_radius + 1)
+
+    peak_val = float(mf_snr_cube[peak_t, py, px])
+    snr_floor = max(4.8, 0.55 * peak_val)
+
+    def _local_peak(t: int, ref_y: float, ref_x: float) -> Optional[tuple[float, float]]:
+        box = mf_snr_cube[t, y0:y1, x0:x1]
+        # Only search within max_step_px of the previous tracked position
+        yy_b, xx_b = np.mgrid[0 : box.shape[0], 0 : box.shape[1]]
+        near = ((yy_b - ref_y) ** 2 + (xx_b - ref_x) ** 2) <= max_step_px**2
+        masked = np.where(near, box, -np.inf)
+        mval = float(np.max(masked))
+        if mval < snr_floor:
+            return None
+        ly, lx = np.unravel_index(int(np.argmax(masked)), box.shape)
+        sy0, sy1 = max(0, ly - 1), min(box.shape[0], ly + 2)
+        sx0, sx1 = max(0, lx - 1), min(box.shape[1], lx + 2)
+        sub = np.clip(box[sy0:sy1, sx0:sx1], 0.0, None)
+        s_sum = float(np.sum(sub))
+        if s_sum <= 0:
+            return float(ly), float(lx)
+        yy_s, xx_s = np.mgrid[sy0:sy1, sx0:sx1]
+        return float(np.sum(sub * yy_s) / s_sum), float(np.sum(sub * xx_s) / s_sum)
+
+    win_lo = max(0, min(start_t, peak_t - 5))
+    win_hi = min(n - 1, max(end_t, peak_t + 5))
+
+    center_y = float(py - y0)
+    center_x = float(px - x0)
+    p0 = _local_peak(peak_t, center_y, center_x)
+    if p0 is None:
+        return 0.0
+
+    # Track backward from peak_t
+    back: list[tuple[int, float, float]] = []
+    cur_y, cur_x = p0
+    for t in range(peak_t - 1, win_lo - 1, -1):
+        nxt = _local_peak(t, cur_y, cur_x)
+        if nxt is None:
+            break
+        cur_y, cur_x = nxt
+        back.append((t, cur_y, cur_x))
+    back.reverse()
+
+    # Track forward from peak_t
+    fwd: list[tuple[int, float, float]] = []
+    cur_y, cur_x = p0
+    for t in range(peak_t + 1, win_hi + 1):
+        nxt = _local_peak(t, cur_y, cur_x)
+        if nxt is None:
+            break
+        cur_y, cur_x = nxt
+        fwd.append((t, cur_y, cur_x))
+
+    positions = back + [(peak_t, p0[0], p0[1])] + fwd
+    if len(positions) < 3:
+        return 0.0
+
+    k = max(1, len(positions) // 3)
+    early_y = float(np.median([p[1] for p in positions[:k]]))
+    early_x = float(np.median([p[2] for p in positions[:k]]))
+    late_y = float(np.median([p[1] for p in positions[-k:]]))
+    late_x = float(np.median([p[2] for p in positions[-k:]]))
+    return float(np.hypot(late_x - early_x, late_y - early_y))
+
+
+def _extract_padded_cutout(
+    cube: np.ndarray, t0: int, t1: int, py: int, px: int, radius: int = 14
+) -> np.ndarray:
+    """Extract a guaranteed (T, 2*r+1, 2*r+1) cutout centered on (py, px) with zero padding."""
+    _, h, w = cube.shape
+    size = 2 * radius + 1
+    out = np.zeros((t1 - t0, size, size), dtype=np.float32)
+
+    src_y0 = max(0, py - radius)
+    src_y1 = min(h, py + radius + 1)
+    src_x0 = max(0, px - radius)
+    src_x1 = min(w, px + radius + 1)
+
+    dst_y0 = src_y0 - (py - radius)
+    dst_y1 = dst_y0 + (src_y1 - src_y0)
+    dst_x0 = src_x0 - (px - radius)
+    dst_x1 = dst_x0 + (src_x1 - src_x0)
+
+    out[:, dst_y0:dst_y1, dst_x0:dst_x1] = cube[t0:t1, src_y0:src_y1, src_x0:src_x1]
+    return out
+
+
 def _analyze_chunk(
     frames: np.ndarray,
     timestamps_sec: np.ndarray,
@@ -341,11 +505,39 @@ def _analyze_chunk(
     active_backend: str,
     sensor_defect_snr_map: np.ndarray,
     reference_template: Optional[np.ndarray] = None,
-) -> tuple[list[FlashCandidate], np.ndarray, np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]:
-    """Run registration, rolling background subtraction, 3D matched filter, and classification on one chunk."""
-    n_frames, h, w = frames.shape
+) -> tuple[
+    list[FlashCandidate],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    tuple[float, float],
+    int,
+    int,
+]:
+    """Run quality gate, alignment, rolling background, 3D matched filter, and classification."""
+    raw_n, h, w = frames.shape
+    orig_indices = np.arange(frame_offset, frame_offset + raw_n, dtype=int)
 
-    aligned, shifts_xy, ref_template = align_planet_frames(
+    if cfg.enable_quality_gate:
+        valid_mask = filter_bad_frames(
+            frames,
+            min_flux_fraction=cfg.min_flux_fraction,
+            min_sharpness_fraction=cfg.min_sharpness_fraction,
+        )
+        dropped_count = int(raw_n - np.sum(valid_mask))
+        frames = frames[valid_mask]
+        timestamps_sec = timestamps_sec[valid_mask]
+        orig_indices = orig_indices[valid_mask]
+    else:
+        dropped_count = 0
+
+    n_frames = len(frames)
+    if n_frames < 5:
+        empty = np.zeros((h, w), dtype=np.float32)
+        return [], empty, empty, empty, np.zeros((h, w), dtype=bool), (w / 2.0, h / 2.0), n_frames, dropped_count
+
+    aligned, shifts_xy, _ = align_planet_frames(
         frames, reference_template=reference_template, backend=active_backend
     )
     residual_cube, chunk_median = compute_background_residuals(
@@ -374,7 +566,6 @@ def _analyze_chunk(
     )
     mf_mad = median_axis0(np.abs(mf_cube), backend=active_backend)
     raw_sigma_mf = 1.4826 * mf_mad
-    # Smooth local noise floor prevents short-chunk MAD underestimation on individual pixels
     smooth_sigma_mf = gaussian_filter(raw_sigma_mf, sigma=3.0)
     sigma_mf = np.maximum(
         np.maximum(raw_sigma_mf, 0.85 * smooth_sigma_mf),
@@ -436,17 +627,30 @@ def _analyze_chunk(
         duration_frames = end_local - start_local + 1
         duration_sec = duration_frames / fps
 
-        # PSF cutout on single peak frame
+        # PSF shape on single peak frame
         patch_r = 5
         y0, y1 = max(0, py - patch_r), min(h, py + patch_r + 1)
         x0, x1 = max(0, px - patch_r), min(w, px + patch_r + 1)
         psf_sigma, center_frac = _measure_patch_psf(residual_cube[peak_t, y0:y1, x0:x1])
 
-        # Larger 29x29 display cutout saved on candidate (keeps memory constant across chunks)
-        disp_r = 14
-        dy0, dy1 = max(0, py - disp_r), min(h, py + disp_r + 1)
-        dx0, dx1 = max(0, px - disp_r), min(w, px + disp_r + 1)
-        peak_patch = residual_cube[peak_t, dy0:dy1, dx0:dx1].copy()
+        # Motion drift check (catches streaking satellites / moving transits)
+        centroid_drift = _measure_centroid_drift(
+            mf_snr_cube, int(py), int(px), peak_t, start_local, end_local
+        )
+
+        # Compact blink cutouts (+/- 12 frames around event, capped at 48 frames)
+        blink_lo = max(0, min(start_local - 10, peak_t - 15))
+        blink_hi = min(n_frames, max(end_local + 11, peak_t + 16))
+        if blink_hi - blink_lo > 48:
+            blink_lo = max(0, peak_t - 20)
+            blink_hi = min(n_frames, blink_lo + 48)
+        blink_aligned = _extract_padded_cutout(aligned, blink_lo, blink_hi, int(py), int(px), radius=14)
+        blink_residual = _extract_padded_cutout(
+            residual_cube, blink_lo, blink_hi, int(py), int(px), radius=14
+        )
+        peak_patch = blink_residual[peak_t - blink_lo].copy()
+        blink_frames = [int(orig_indices[k]) for k in range(blink_lo, blink_hi)]
+        blink_times = [float(timestamps_sec[k]) for k in range(blink_lo, blink_hi)]
 
         # Sensor-plane hot pixel check
         sx = int(round(px + shifts_xy[peak_t, 0]))
@@ -484,6 +688,10 @@ def _analyze_chunk(
             )
         if limb_dist < cfg.min_limb_distance_px:
             reasons.append(f"near_limb ({limb_dist:.1f}px < {cfg.min_limb_distance_px:.1f}px)")
+        if centroid_drift > cfg.max_centroid_drift_px:
+            reasons.append(
+                f"moving_object (drift={centroid_drift:.1f}px > {cfg.max_centroid_drift_px:.1f}px)"
+            )
 
         active_total = int(np.sum(lc_snr >= 3.0))
         if active_total > int(cfg.max_duration_fraction * n_frames):
@@ -496,10 +704,10 @@ def _analyze_chunk(
                 y=float(py),
                 planet_dx=float(px - p_cx),
                 planet_dy=float(py - p_cy),
-                peak_frame=frame_offset + peak_t,
+                peak_frame=int(orig_indices[peak_t]),
                 peak_time_sec=float(timestamps_sec[peak_t]),
-                start_frame=frame_offset + start_local,
-                end_frame=frame_offset + end_local,
+                start_frame=int(orig_indices[start_local]),
+                end_frame=int(orig_indices[end_local]),
                 duration_frames=duration_frames,
                 duration_sec=duration_sec,
                 peak_mf_snr=peak_mf_snr,
@@ -508,16 +716,30 @@ def _analyze_chunk(
                 psf_sigma_px=psf_sigma,
                 center_flux_fraction=center_frac,
                 limb_distance_px=limb_dist,
+                centroid_drift_px=centroid_drift,
                 is_bolide=(len(reasons) == 0),
                 rejection_reasons=reasons,
                 lightcurve_time_sec=[float(t) for t in timestamps_sec],
                 lightcurve_adu=[float(v) for v in lc_adu],
                 lightcurve_snr=[float(v) for v in lc_snr],
                 peak_patch=peak_patch,
+                blink_aligned=blink_aligned,
+                blink_residual=blink_residual,
+                blink_frames=blink_frames,
+                blink_times_sec=blink_times,
             )
         )
 
-    return candidates, chunk_median, max_minus_median, max_mf_snr_map, disk_mask, (float(p_cx), float(p_cy))
+    return (
+        candidates,
+        chunk_median,
+        max_minus_median,
+        max_mf_snr_map,
+        disk_mask,
+        (float(p_cx), float(p_cy)),
+        n_frames,
+        dropped_count,
+    )
 
 
 def _deduplicate_candidates(candidates: list[FlashCandidate]) -> list[FlashCandidate]:
@@ -525,7 +747,6 @@ def _deduplicate_candidates(candidates: list[FlashCandidate]) -> list[FlashCandi
     if not candidates:
         return []
 
-    # Sort confirmed bolides first, then descending matched-filter SNR
     sorted_cands = sorted(
         candidates, key=lambda c: (not c.is_bolide, -max(c.peak_mf_snr, 0.55 * c.peak_raw_snr))
     )
@@ -541,7 +762,6 @@ def _deduplicate_candidates(candidates: list[FlashCandidate]) -> list[FlashCandi
         if not is_dup:
             kept.append(cand)
 
-    # Re-assign clean sequential IDs sorted by detection strength
     kept.sort(key=lambda c: -max(c.peak_mf_snr, 0.55 * c.peak_raw_snr))
     for i, c in enumerate(kept, start=1):
         c.candidate_id = i
@@ -556,7 +776,6 @@ def scan_video(video: SerVideo, config: Optional[DetectorConfig] = None) -> Scan
     ts = video.timestamps_sec
     total = len(frames)
 
-    # Sample evenly for sensor-plane hot pixel map
     sample_idx = np.unique(np.linspace(0, total - 1, min(120, total), dtype=int))
     sensor_defect_snr_map = _compute_sensor_defect_snr_map(frames[sample_idx])
 
@@ -568,11 +787,12 @@ def scan_video(video: SerVideo, config: Optional[DetectorConfig] = None) -> Scan
     global_disk_mask: Optional[np.ndarray] = None
     planet_center = (frames.shape[2] / 2.0, frames.shape[1] / 2.0)
     num_chunks = 0
+    total_dropped = 0
 
     start = 0
     while start < total:
         end = min(total, start + cfg.chunk_frames)
-        cands, c_med, c_diff, c_snr, c_mask, p_center = _analyze_chunk(
+        cands, c_med, c_diff, c_snr, c_mask, p_center, _, dropped = _analyze_chunk(
             frames[start:end],
             ts[start:end],
             frame_offset=start,
@@ -583,6 +803,11 @@ def scan_video(video: SerVideo, config: Optional[DetectorConfig] = None) -> Scan
             reference_template=global_median,
         )
         all_candidates.extend(cands)
+        # Avoid double-counting dropped frames in overlap region
+        if num_chunks == 0:
+            total_dropped += dropped
+        else:
+            total_dropped += int(round(dropped * (end - start - cfg.overlap_frames) / max(end - start, 1)))
         if global_median is None:
             global_median = c_med
             global_max_diff = c_diff
@@ -598,9 +823,18 @@ def scan_video(video: SerVideo, config: Optional[DetectorConfig] = None) -> Scan
         start += step
 
     deduped = _deduplicate_candidates(all_candidates)
+    total_dropped = min(total_dropped, total)
+    end_utc = None
+    if video.start_time_utc is not None and len(ts) > 0:
+        from datetime import timedelta
+
+        end_utc = video.start_time_utc + timedelta(seconds=float(ts[-1]))
+
     return ScanResult(
         fps=video.fps,
         num_frames=total,
+        frames_analyzed=total - total_dropped,
+        frames_dropped_quality=total_dropped,
         backend_used=active_backend,
         background_mode=cfg.background_mode,
         num_chunks=num_chunks,
@@ -610,6 +844,11 @@ def scan_video(video: SerVideo, config: Optional[DetectorConfig] = None) -> Scan
         max_mf_snr_map=global_max_snr,
         disk_mask=global_disk_mask,
         candidates=deduped,
+        start_time_utc=video.start_time_utc,
+        end_time_utc=end_utc,
+        observer=video.header.observer,
+        instrument=video.header.instrument,
+        telescope=video.header.telescope,
     )
 
 
@@ -640,6 +879,7 @@ def scan_video_stream(
     planet_center = (stream.metadata.width / 2.0, stream.metadata.height / 2.0)
     num_chunks = 0
     frames_seen = 0
+    total_dropped = 0
 
     for start, end, chunk_frames, chunk_ts in stream.iter_chunks(
         chunk_frames=cfg.chunk_frames,
@@ -649,7 +889,7 @@ def scan_video_stream(
         if len(chunk_frames) == 0:
             break
         frames_seen = max(frames_seen, end)
-        cands, c_med, c_diff, c_snr, c_mask, p_center = _analyze_chunk(
+        cands, c_med, c_diff, c_snr, c_mask, p_center, _, dropped = _analyze_chunk(
             chunk_frames,
             chunk_ts,
             frame_offset=start,
@@ -660,6 +900,11 @@ def scan_video_stream(
             reference_template=global_median,
         )
         all_candidates.extend(cands)
+        if num_chunks == 0:
+            total_dropped += dropped
+        else:
+            unique_span = max(1, (end - start) - cfg.overlap_frames)
+            total_dropped += int(round(dropped * unique_span / max(end - start, 1)))
         if global_median is None:
             global_median = c_med
             global_max_diff = c_diff
@@ -672,9 +917,13 @@ def scan_video_stream(
         num_chunks += 1
 
     deduped = _deduplicate_candidates(all_candidates)
+    n_tot = frames_seen or total
+    total_dropped = min(total_dropped, n_tot)
     return ScanResult(
         fps=fps,
-        num_frames=frames_seen or total,
+        num_frames=n_tot,
+        frames_analyzed=n_tot - total_dropped,
+        frames_dropped_quality=total_dropped,
         backend_used=active_backend,
         background_mode=cfg.background_mode,
         num_chunks=num_chunks,
@@ -684,6 +933,11 @@ def scan_video_stream(
         max_mf_snr_map=global_max_snr,
         disk_mask=global_disk_mask,
         candidates=deduped,
+        start_time_utc=stream.metadata.start_time_utc,
+        end_time_utc=stream.metadata.end_time_utc,
+        observer=stream.metadata.observer,
+        instrument=stream.metadata.instrument,
+        telescope=stream.metadata.telescope,
     )
 
 

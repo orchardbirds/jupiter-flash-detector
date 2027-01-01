@@ -2,7 +2,8 @@
 
 Implements the Lucam-Recorder / FireCapture / SharpCap SER v3 binary format:
 - Fixed 178-byte little-endian header
-- Raw uncompressed 8-bit or 16-bit frames (Mono, Bayer, RGB, or BGR)
+- Raw uncompressed 8-bit or 16-bit frames (Mono, Bayer RGGB/GRBG/GBRG/BGGR, RGB, or BGR)
+- Proper OpenCV Bayer CFA demosaicing for one-shot color planetary cameras (e.g. ZWO ASI)
 - Optional trailing table of 64-bit per-frame UTC timestamps (100-ns ticks since 0001-01-01)
 """
 
@@ -14,7 +15,9 @@ from pathlib import Path
 import struct
 from typing import Optional
 
+import cv2
 import numpy as np
+from scipy.ndimage import uniform_filter
 
 SER_HEADER_SIZE = 178
 SER_FILE_ID = b"LUCAM-RECORDER"
@@ -24,9 +27,22 @@ _UNIX_EPOCH_TICKS = 621_355_968_000_000_000
 _TICKS_PER_SECOND = 10_000_000
 
 COLOR_MONO = 0
+COLOR_BAYER_RGGB = 8
+COLOR_BAYER_GRBG = 9
+COLOR_BAYER_GBRG = 10
+COLOR_BAYER_BGGR = 11
 COLOR_RGB = 100
 COLOR_BGR = 101
 BAYER_IDS = {8, 9, 10, 11, 16, 17, 18, 19}
+
+# OpenCV Bayer naming uses the 2x2 sub-block starting at row 0, col 1 / row 1, col 0
+# (opposite order from standard astronomical RGGB top-left convention).
+_SER_BAYER_TO_CV2_BGR = {
+    COLOR_BAYER_RGGB: cv2.COLOR_BAYER_BG2BGR,
+    COLOR_BAYER_GRBG: cv2.COLOR_BAYER_GB2BGR,
+    COLOR_BAYER_GBRG: cv2.COLOR_BAYER_GR2BGR,
+    COLOR_BAYER_BGGR: cv2.COLOR_BAYER_RG2BGR,
+}
 
 
 @dataclass(frozen=True)
@@ -64,6 +80,7 @@ class SerVideo:
     frames: np.ndarray  # shape: (N, H, W) float32 luminance
     timestamps_sec: np.ndarray  # shape: (N,) float64 seconds from start
     fps: float
+    start_time_utc: Optional[datetime] = None
 
 
 def datetime_to_ticks(dt: datetime) -> int:
@@ -77,8 +94,11 @@ def ticks_to_datetime(ticks: int) -> Optional[datetime]:
     """Convert SER 100-ns ticks to a UTC datetime, or None if invalid/zero."""
     if ticks <= 0:
         return None
-    delta_us = (ticks - _UNIX_EPOCH_TICKS) / 10.0
-    return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=delta_us)
+    try:
+        delta_us = (ticks - _UNIX_EPOCH_TICKS) / 10.0
+        return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=delta_us)
+    except OverflowError:
+        return None
 
 
 def _decode_ascii(raw: bytes) -> str:
@@ -88,6 +108,36 @@ def _decode_ascii(raw: bytes) -> str:
 def _encode_ascii(text: str, length: int) -> bytes:
     encoded = text.encode("ascii", errors="replace")[:length]
     return encoded.ljust(length, b"\x00")
+
+
+def demosaic_bayer_to_luminance(raw_frames: np.ndarray, color_id: int) -> np.ndarray:
+    """Demosaic raw 8-bit or 16-bit Bayer CFA frames (N, H, W) to float32 luminance.
+
+    Uses OpenCV bilinear Bayer demosaicing for standard RGBG patterns (preserving full
+    native spatial resolution without 2x2 box-blurring) and falls back to 2x2 box average
+    for uncommon CMYG Bayer sensors.
+    """
+    cv_code = _SER_BAYER_TO_CV2_BGR.get(color_id)
+    if cv_code is None:
+        return uniform_filter(raw_frames.astype(np.float32), size=(1, 2, 2))
+
+    # OpenCV cvtColor supports uint8 and uint16 natively
+    if raw_frames.dtype not in (np.uint8, np.uint16):
+        max_val = float(np.max(raw_frames)) if raw_frames.size else 0.0
+        src = (
+            np.clip(np.round(raw_frames), 0, 255).astype(np.uint8)
+            if max_val <= 255.0
+            else np.clip(np.round(raw_frames), 0, 65535).astype(np.uint16)
+        )
+    else:
+        src = raw_frames
+
+    n, h, w = src.shape
+    out = np.empty((n, h, w), dtype=np.float32)
+    for i in range(n):
+        bgr = cv2.cvtColor(src[i], cv_code).astype(np.float32)
+        out[i] = 0.114 * bgr[..., 0] + 0.587 * bgr[..., 1] + 0.299 * bgr[..., 2]
+    return out
 
 
 def read_ser_header(path: str | Path) -> SerHeader:
@@ -152,7 +202,6 @@ def read_ser(
     if header.bytes_per_sample == 1:
         dtype = np.dtype("u1")
     else:
-        # SER v3 spec: LittleEndian==1 -> little-endian uint16, 0 -> big-endian uint16
         dtype = np.dtype("<u2" if header.little_endian != 0 else ">u2")
 
     data_bytes_total = header.frame_count * header.frame_bytes
@@ -173,25 +222,25 @@ def read_ser(
     if header.num_planes == 3:
         raw_arr = raw_arr.reshape((n_frames, header.height, header.width, 3)).astype(np.float32)
         if header.color_id == COLOR_BGR:
-            # BGR -> luminance
             frames = 0.114 * raw_arr[..., 0] + 0.587 * raw_arr[..., 1] + 0.299 * raw_arr[..., 2]
         else:
-            # RGB -> luminance
             frames = 0.299 * raw_arr[..., 0] + 0.587 * raw_arr[..., 1] + 0.114 * raw_arr[..., 2]
     else:
-        frames = raw_arr.reshape((n_frames, header.height, header.width)).astype(np.float32)
+        reshaped = raw_arr.reshape((n_frames, header.height, header.width))
         if header.color_id in BAYER_IDS:
-            # Simple 2x2 box-filter luminance approximation for raw Bayer CFA frames
-            from scipy.ndimage import uniform_filter
+            frames = demosaic_bayer_to_luminance(reshaped, header.color_id)
+        else:
+            frames = reshaped.astype(np.float32)
 
-            frames = uniform_filter(frames, size=(1, 2, 2))
-
-    # Normalize timestamps to seconds from frame 0
+    start_utc = ticks_to_datetime(header.date_time_utc)
     if raw_ticks is not None and len(raw_ticks) == n_frames and raw_ticks[-1] > raw_ticks[0]:
         timestamps_sec = (raw_ticks - raw_ticks[0]).astype(np.float64) / _TICKS_PER_SECOND
         diffs = np.diff(timestamps_sec)
         positive_diffs = diffs[diffs > 0]
         fps = float(1.0 / np.median(positive_diffs)) if len(positive_diffs) > 0 else default_fps
+        trailer_start = ticks_to_datetime(int(raw_ticks[0]))
+        if trailer_start is not None:
+            start_utc = trailer_start
     else:
         timestamps_sec = np.arange(n_frames, dtype=np.float64) / default_fps
         fps = default_fps
@@ -201,6 +250,7 @@ def read_ser(
         frames=frames,
         timestamps_sec=timestamps_sec,
         fps=fps,
+        start_time_utc=start_utc,
     )
 
 
@@ -210,17 +260,18 @@ def write_ser(
     *,
     fps: float = 30.0,
     pixel_depth: int = 16,
+    color_id: int = COLOR_MONO,
     observer: str = "Synthetic Observer",
     instrument: str = "Mac-M3-SimCam",
     telescope: str = "Synthetic-280mm-SCT",
     start_time_utc: Optional[datetime] = None,
 ) -> Path:
-    """Write a grayscale (N, H, W) array to a compliant SER v3 file with UTC trailer."""
+    """Write a single-plane (N, H, W) mono or Bayer array to a compliant SER v3 file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
     if frames.ndim != 3:
-        raise ValueError(f"Expected 3D mono array (N, H, W), got shape {frames.shape}")
+        raise ValueError(f"Expected 3D single-plane array (N, H, W), got shape {frames.shape}")
 
     n_frames, height, width = frames.shape
     start_utc = start_time_utc or datetime.now(timezone.utc)
@@ -229,8 +280,8 @@ def write_ser(
     header_bytes = struct.pack(
         "<14s7i40s40s40s2q",
         SER_FILE_ID,
-        0,  # LuID
-        COLOR_MONO,
+        0,
+        color_id,
         1,  # LittleEndian = True
         width,
         height,
