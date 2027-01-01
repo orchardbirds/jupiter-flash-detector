@@ -15,7 +15,7 @@ from jupiter_flash import __version__
 from jupiter_flash.detector import DetectorConfig, scan_file
 from jupiter_flash.visualize import save_candidate_blink_gifs, save_diagnostic_plots
 
-SUPPORTED_EXTENSIONS = {".ser", ".avi", ".mp4", ".mov", ".mkv"}
+SUPPORTED_EXTENSIONS = {".ser", ".avi", ".mp4", ".mov", ".mkv", ".ogv", ".webm"}
 
 
 @dataclass

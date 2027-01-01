@@ -56,14 +56,17 @@ class VideoStream:
     def sample_frames(self, count: int = 120) -> np.ndarray:
         """Read up to `count` evenly spaced raw frames across the video."""
         n = self.metadata.num_frames
-        if n == 0:
+        if n <= 0:
             return np.empty((0, self.metadata.height, self.metadata.width), dtype=np.float32)
         indices = np.unique(np.linspace(0, n - 1, min(count, n), dtype=int))
-        out = np.empty((len(indices), self.metadata.height, self.metadata.width), dtype=np.float32)
-        for k, idx in enumerate(indices):
+        collected: list[np.ndarray] = []
+        for idx in indices:
             chunk, _ = self.read_chunk(int(idx), int(idx) + 1)
-            out[k] = chunk[0]
-        return out
+            if len(chunk) > 0:
+                collected.append(chunk[0])
+        if not collected:
+            return np.empty((0, self.metadata.height, self.metadata.width), dtype=np.float32)
+        return np.stack(collected, axis=0)
 
     def iter_chunks(
         self, chunk_frames: int = 900, overlap_frames: int = 60, max_frames: Optional[int] = None
@@ -255,6 +258,25 @@ class CvVideoStream(VideoStream):
             else:
                 gray = frame.astype(np.float32)
             buf.append(gray)
+
+        # Fallback for containers (e.g. Ogg Theora .ogv) that don't support random CAP_PROP_POS_FRAMES seek
+        if not buf and start < self.metadata.num_frames:
+            self._cap.release()
+            self._cap = cv2.VideoCapture(str(self.path))
+            for idx in range(start + count):
+                ok, frame = self._cap.read()
+                if not ok or frame is None:
+                    break
+                if idx >= start:
+                    if frame.ndim == 3:
+                        gray = (
+                            0.114 * frame[..., 0].astype(np.float32)
+                            + 0.587 * frame[..., 1].astype(np.float32)
+                            + 0.299 * frame[..., 2].astype(np.float32)
+                        )
+                    else:
+                        gray = frame.astype(np.float32)
+                    buf.append(gray)
 
         if not buf:
             return (

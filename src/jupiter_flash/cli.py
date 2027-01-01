@@ -14,7 +14,11 @@ from jupiter_flash.calibration import run_injection_recovery_calibration
 from jupiter_flash.detector import DetectorConfig, scan_file
 from jupiter_flash.synthetic import generate_synthetic_jupiter
 from jupiter_flash.ui import launch_ui
-from jupiter_flash.visualize import save_candidate_blink_gifs, save_diagnostic_plots
+from jupiter_flash.visualize import (
+    save_candidate_blink_gifs,
+    save_diagnostic_plots,
+    save_showcase_gif,
+)
 
 
 def _cmd_generate(args: argparse.Namespace) -> int:
@@ -137,6 +141,11 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         print(f"Saved plot:   {p}")
     for cid, gp in gifs.items():
         print(f"Saved blink:  {gp} (candidate #{cid})")
+    if args.showcase_gif and result.confirmed_bolides:
+        best = max(result.confirmed_bolides, key=lambda c: c.peak_mf_snr)
+        showcase_path = out_dir / f"showcase_bolide_{best.candidate_id:02d}.gif"
+        save_showcase_gif(args.input, result, best, showcase_path)
+        print(f"Saved showcase GIF: {showcase_path}")
     return 0
 
 
@@ -268,6 +277,7 @@ def _add_scan_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--overlap-frames", type=int, default=60)
     p.add_argument("--backend", choices=["auto", "mlx", "cpu"], default="auto")
     p.add_argument("--gif-all", action="store_true", help="Export blink GIFs for rejected candidates too")
+    p.add_argument("--showcase-gif", action="store_true", help="Export 3-panel animated showcase GIF for top bolide")
     p.add_argument("--verbose", action="store_true", help="Print all rejected artifacts")
 
 

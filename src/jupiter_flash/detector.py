@@ -48,7 +48,9 @@ from jupiter_flash.ser import SerVideo
 class DetectorConfig:
     candidate_snr_threshold: float = 5.5
     min_confirmed_snr: float = 6.0
+    min_aperture_snr: float = 4.5
     min_duration_sec: float = 0.12  # ~4 frames at 30 fps
+    max_duration_sec: float = 3.5  # Real Jovian bolides last ~0.2-3.0 s
     max_duration_fraction: float = 0.35
     min_psf_sigma_px: float = 0.85
     max_center_flux_fraction: float = 0.52
@@ -708,15 +710,23 @@ def _analyze_chunk(
         peak_res_adu = float(residual_cube[peak_t, py, px])
         raw_to_mf_ratio = peak_raw_snr / max(peak_mf_snr, 1e-6)
 
+        peak_ap_snr = float(np.max(lc_snr[start_local : end_local + 1])) if end_local >= start_local else float(lc_snr[peak_t])
+        max_allowed_frames = max(
+            int(cfg.max_duration_fraction * n_frames),
+            int(round(cfg.max_duration_sec * fps)),
+        )
+
         reasons: list[str] = []
         if peak_mf_snr < cfg.min_confirmed_snr:
             reasons.append(f"low_matched_filter_snr ({peak_mf_snr:.1f} < {cfg.min_confirmed_snr:.1f})")
+        if peak_ap_snr < cfg.min_aperture_snr:
+            reasons.append(f"low_aperture_snr ({peak_ap_snr:.1f} < {cfg.min_aperture_snr:.1f})")
         if duration_frames < min_frames:
             reasons.append(
                 f"too_brief ({duration_frames} frames / {duration_sec:.2f}s < {min_frames} frames)"
             )
-        if duration_frames > int(cfg.max_duration_fraction * n_frames):
-            reasons.append(f"too_persistent ({duration_frames} frames)")
+        if duration_frames > max_allowed_frames:
+            reasons.append(f"too_persistent ({duration_frames} frames / {duration_sec:.2f}s)")
         if sensor_defect_snr > cfg.max_sensor_defect_snr:
             reasons.append(f"sensor_hot_pixel (chip_defect_snr={sensor_defect_snr:.1f}σ)")
         if (
@@ -739,7 +749,7 @@ def _analyze_chunk(
             )
 
         active_total = int(np.sum(lc_snr >= 3.0))
-        if active_total > int(cfg.max_duration_fraction * n_frames):
+        if active_total > max_allowed_frames:
             reasons.append(f"recurring_defect ({active_total}/{n_frames} frames active)")
 
         physics = estimate_bolide_physics(

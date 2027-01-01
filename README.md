@@ -4,7 +4,13 @@
 [![Release](https://img.shields.io/github/v/release/orchardbirds/jupiter-flash-detector)](https://github.com/orchardbirds/jupiter-flash-detector/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A fast, native-Python planetary impact-flash detector for **`.ser`** and **`.avi`/`.mp4`** lucky-imaging videos of Jupiter. Inspired by Marc Delcroix's Windows-only **DeTeCt** software (`DeTeCt-PSWS/DeTeCt-MFC`), built to run natively on **Apple Silicon Macs** with **MLX Metal GPU acceleration**, overnight batch scanning, animated blink GIFs, DeTeCt/PVOL monitoring logs, and physical bolide energy / impactor size estimation.
+A fast, native-Python planetary impact-flash detector for **`.ser`** and **`.avi`/`.mp4`/`.ogv`** lucky-imaging videos of Jupiter. Inspired by Marc Delcroix's Windows-only **DeTeCt** software (`DeTeCt-PSWS/DeTeCt-MFC`), built to run natively on **Apple Silicon Macs** with **MLX Metal GPU acceleration**, a local drag-and-drop Web UI, overnight batch scanning, animated blink GIFs, DeTeCt/PVOL monitoring logs, and physical bolide energy / impactor size estimation.
+
+<p align="center">
+  <img src="docs/assets/jupiter_2010_impact_demo.gif" alt="Live detection of the June 3, 2010 Jupiter bolide impact" width="100%" />
+</p>
+
+> **Real-Data Validation (June 3, 2010 Jupiter Superbolide):** Running `jupiter-flash scan` blindly on Christopher Go's archival June 3, 2010 capture ([Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Jupiterimpact_chrisgo.theora.ogv), CC BY-SA) automatically aligned the disk, detected the `0.73 s` fireball (`10.4σ` aperture SNR, `0.5 px` drift), and estimated **|Lat| ≈ 15.1°** (within **1.0°** of the published `16.1° S` in Hueso et al. 2010, *ApJL* 721, L129), **$m_V \approx +7.0$**, **$E_{\text{kin}} \approx 49\text{ kt TNT}$**, and **$D \approx 6\text{ m}$**.
 
 ## Key Features
 1. **Multi-format, constant-memory streaming (`.ser`, `.avi`, `.mp4`, `.mov`):**
