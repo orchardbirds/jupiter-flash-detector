@@ -17,6 +17,7 @@ from PIL import Image
 from jupiter_flash.accel import mlx_available, resolve_backend
 from jupiter_flash.batch import scan_directory
 from jupiter_flash.calibration import run_injection_recovery_calibration
+from jupiter_flash.chromatic import estimate_blackbody_temp_k
 from jupiter_flash.detector import DetectorConfig, scan_file, scan_video
 from jupiter_flash.physics import estimate_bolide_physics, pixel_to_jupiter_latlon
 from jupiter_flash.ser import COLOR_BAYER_RGGB, SER_HEADER_SIZE, read_ser, read_ser_header, write_ser
@@ -400,6 +401,86 @@ def test_ui_server_status_upload_and_artifact_serving(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_chromatic_bayer_blackbody_temperature_and_single_channel_rejection(tmp_path: Path) -> None:
+    # Analytical check: Planck blackbody calibrated against 4650 K Jupiter recovers 6800 K accurately
+    from jupiter_flash.chromatic import JUPITER_REF_TEMP_K, _planck_rgb_ratios
+
+    j_rg, j_bg = _planck_rgb_ratios(JUPITER_REF_TEMP_K)
+    b_rg, b_bg = _planck_rgb_ratios(6800.0)
+    t_est = estimate_blackbody_temp_k(b_rg, 1.0, b_bg, j_rg, 1.0, j_bg)
+    assert t_est is not None and abs(t_est - 6800.0) <= 50.0
+
+    # End-to-end Bayer RGGB capture with a 6800 K bolide recovers broadband RGB + plausible T_eff
+    ser_path, events = generate_synthetic_jupiter(
+        tmp_path / "jupiter_bayer_temp.ser",
+        num_frames=360,
+        fps=30.0,
+        size=256,
+        seed=42,
+        bayer_rggb=True,
+        bolide_temp_k=6800.0,
+        save_manifest=False,
+    )
+    res = scan_file(ser_path)
+    _assert_matches_truth(res, events)
+    bright = max(res.confirmed_bolides, key=lambda c: c.peak_mf_snr)
+    assert bright.chromatic is not None
+    assert bright.chromatic.is_achromatic_broadband is True
+    assert bright.chromatic.channels_active >= 2
+    assert bright.chromatic.blackbody_temp_k is not None
+    assert 4000.0 <= bright.chromatic.blackbody_temp_k <= 12000.0
+
+
+def test_per_capture_self_calibrating_sensitivity_limit(tmp_path: Path) -> None:
+    ser_path, _ = generate_synthetic_jupiter(
+        tmp_path / "jupiter_sens.ser",
+        num_frames=300,
+        fps=30.0,
+        size=256,
+        seed=42,
+        save_manifest=False,
+    )
+    res = scan_file(ser_path)
+    assert res.sensitivity is not None
+    assert res.sensitivity.mag_limit_50 is not None
+    assert 6.0 <= res.sensitivity.mag_limit_50 <= 11.5
+    assert res.sensitivity.min_impactor_diameter_m_50 is not None
+    assert 1.0 <= res.sensitivity.min_impactor_diameter_m_50 <= 12.0
+    if res.sensitivity.mag_limit_90 is not None:
+        # 90% completeness requires a brighter (smaller magnitude number) flash than 50%
+        assert res.sensitivity.mag_limit_90 <= res.sensitivity.mag_limit_50 + 0.05
+
+
+def test_nonrigid_seeing_dewarp_reduces_noise_and_preserves_bolides(tmp_path: Path) -> None:
+    ser_path, events = generate_synthetic_jupiter(
+        tmp_path / "jupiter_turbulent.ser",
+        num_frames=300,
+        fps=30.0,
+        size=256,
+        seed=42,
+        inject_seeing_warp=True,
+        save_manifest=False,
+    )
+    res_rigid = scan_file(ser_path, config=DetectorConfig(enable_dewarp=False, backend="cpu"))
+    res_dewarp = scan_file(ser_path, config=DetectorConfig(enable_dewarp=True, backend="cpu"))
+
+    assert res_dewarp.mean_dewarp_px > 0.15
+    # Non-rigid de-warping must substantially reduce turbulent seeing residual energy
+    rms_rigid = float(np.sqrt(np.mean(res_rigid.max_minus_median[res_rigid.disk_mask] ** 2)))
+    rms_dewarp = float(np.sqrt(np.mean(res_dewarp.max_minus_median[res_dewarp.disk_mask] ** 2)))
+    assert rms_dewarp < 0.75 * rms_rigid
+
+    # And must rescue at least one true bolide with zero false positives!
+    true_bolides = [e for e in events if e.expected_detected]
+    assert len(res_dewarp.confirmed_bolides) >= 1
+    assert len(res_dewarp.confirmed_bolides) >= len(res_rigid.confirmed_bolides)
+    for c in res_dewarp.confirmed_bolides:
+        assert any(
+            np.hypot(c.planet_dx - ev.planet_dx, c.planet_dy - ev.planet_dy) < 5.0
+            for ev in true_bolides
+        ), f"Unexpected false positive under dewarp: {c}"
 
 
 def test_backend_resolution_and_optional_mlx_parity(tmp_path: Path) -> None:

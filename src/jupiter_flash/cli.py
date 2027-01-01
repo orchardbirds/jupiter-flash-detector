@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
 from pathlib import Path
 import tempfile
@@ -34,6 +35,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         inject_bolides=not args.no_bolides,
         inject_cloud_dropout=args.clouds,
         inject_satellite_transit=args.satellite,
+        inject_seeing_warp=args.seeing_warp,
         bayer_rggb=args.bayer_rggb,
     )
     dt = time.perf_counter() - t0
@@ -60,6 +62,9 @@ def _build_detector_config(args: argparse.Namespace) -> DetectorConfig:
         chunk_frames=args.chunk_frames,
         overlap_frames=args.overlap_frames,
         backend=args.backend,
+        enable_chromatic=not args.no_chromatic,
+        enable_sensitivity=not args.no_sensitivity,
+        enable_dewarp=args.dewarp,
     )
 
 
@@ -70,11 +75,22 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     dt = time.perf_counter() - t0
     throughput = result.num_frames / max(dt, 1e-6)
 
+    dewarp_note = f", dewarp={result.mean_dewarp_px:.2f}px" if result.mean_dewarp_px > 0 else ""
     print(
         f"Scanned {args.input} ({result.frames_analyzed}/{result.num_frames} frames @ {result.fps:.1f} fps, "
         f"dropped={result.frames_dropped_quality}) in {dt:.2f}s ({throughput:.0f} frames/s | "
-        f"backend={result.backend_used}, bg={result.background_mode}, chunks={result.num_chunks})"
+        f"backend={result.backend_used}, bg={result.background_mode}, chunks={result.num_chunks}{dewarp_note})"
     )
+    if result.sensitivity is not None and result.sensitivity.mag_limit_50 is not None:
+        s = result.sensitivity
+        print(
+            f"Capture Sensitivity (50% completeness): m_V={s.mag_limit_50:.1f} "
+            f"(90%: {s.mag_limit_90:.1f}) | contrast={s.contrast_limit_50_pct:.2f}% | "
+            f"E_min={s.min_kinetic_energy_kt_50:.1f} kt TNT | D_min={s.min_impactor_diameter_m_50:.1f} m"
+            if s.mag_limit_90 is not None
+            else f"Capture Sensitivity (50% completeness): m_V={s.mag_limit_50:.1f} | "
+            f"D_min={s.min_impactor_diameter_m_50:.1f} m"
+        )
     print(
         f"Summary: {len(result.confirmed_bolides)} confirmed bolide candidate(s), "
         f"{len(result.rejected_candidates)} rejected false positive(s)"
@@ -103,6 +119,13 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 f"D≈{p.impactor_diameter_m:.1f} m | "
                 f"Lat={p.planetographic_lat_deg:+.1f}°, CM{p.cm_offset_lon_deg:+.1f}°"
             )
+        if c.chromatic is not None:
+            ch = c.chromatic
+            t_str = f"T_eff≈{ch.blackbody_temp_k:.0f} K" if ch.blackbody_temp_k else "T_eff=N/A"
+            print(
+                f"       chromatic: RGB SNR=({ch.snr_r:.1f}, {ch.snr_g:.1f}, {ch.snr_b:.1f})σ | "
+                f"active={ch.channels_active}/3 | R-B disp={ch.rb_dispersion_px:.2f}px | {t_str}"
+            )
         if c.rejection_reasons:
             print(f"       reasons: {', '.join(c.rejection_reasons)}")
     if not args.verbose and len(result.rejected_candidates) > 10:
@@ -124,6 +147,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 "fps": result.fps,
                 "backend": result.backend_used,
                 "background_mode": result.background_mode,
+                "mean_dewarp_px": result.mean_dewarp_px,
+                "sensitivity": asdict(result.sensitivity) if result.sensitivity else None,
                 "num_chunks": result.num_chunks,
                 "elapsed_sec": round(dt, 3),
                 "frames_per_sec": round(throughput, 1),
@@ -271,6 +296,9 @@ def _add_scan_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--min-duration", type=float, default=0.12)
     p.add_argument("--limb-margin", type=float, default=5.0)
     p.add_argument("--no-quality-gate", action="store_true", help="Disable cloud/seeing frame filter")
+    p.add_argument("--dewarp", action="store_true", help="Enable non-rigid seeing de-warping before differencing")
+    p.add_argument("--no-chromatic", action="store_true", help="Disable RGB chromatic verification & T_eff")
+    p.add_argument("--no-sensitivity", action="store_true", help="Disable per-capture sensitivity limit estimation")
     p.add_argument("--bg-mode", choices=["rolling", "global"], default="rolling")
     p.add_argument("--rolling-window", type=float, default=5.0)
     p.add_argument("--chunk-frames", type=int, default=900)
@@ -299,6 +327,7 @@ def main() -> int:
     p_gen.add_argument("--no-bolides", action="store_true", help="Generate a null-detection capture")
     p_gen.add_argument("--clouds", action="store_true", help="Inject cloud blackout + seeing blowout")
     p_gen.add_argument("--satellite", action="store_true", help="Inject moving satellite transit trap")
+    p_gen.add_argument("--seeing-warp", action="store_true", help="Inject non-rigid atmospheric seeing warp")
     p_gen.add_argument("--bayer-rggb", action="store_true", help="Write raw Bayer RGGB color SER")
     p_gen.set_defaults(func=_cmd_generate)
 

@@ -110,18 +110,13 @@ def _encode_ascii(text: str, length: int) -> bytes:
     return encoded.ljust(length, b"\x00")
 
 
-def demosaic_bayer_to_luminance(raw_frames: np.ndarray, color_id: int) -> np.ndarray:
-    """Demosaic raw 8-bit or 16-bit Bayer CFA frames (N, H, W) to float32 luminance.
-
-    Uses OpenCV bilinear Bayer demosaicing for standard RGBG patterns (preserving full
-    native spatial resolution without 2x2 box-blurring) and falls back to 2x2 box average
-    for uncommon CMYG Bayer sensors.
-    """
+def demosaic_bayer_to_rgb(raw_frames: np.ndarray, color_id: int) -> np.ndarray:
+    """Demosaic raw 8-bit or 16-bit Bayer CFA frames (N, H, W) to float32 RGB (N, H, W, 3)."""
     cv_code = _SER_BAYER_TO_CV2_BGR.get(color_id)
     if cv_code is None:
-        return uniform_filter(raw_frames.astype(np.float32), size=(1, 2, 2))
+        lum = uniform_filter(raw_frames.astype(np.float32), size=(1, 2, 2))
+        return np.repeat(lum[..., None], 3, axis=-1)
 
-    # OpenCV cvtColor supports uint8 and uint16 natively
     if raw_frames.dtype not in (np.uint8, np.uint16):
         max_val = float(np.max(raw_frames)) if raw_frames.size else 0.0
         src = (
@@ -133,11 +128,20 @@ def demosaic_bayer_to_luminance(raw_frames: np.ndarray, color_id: int) -> np.nda
         src = raw_frames
 
     n, h, w = src.shape
-    out = np.empty((n, h, w), dtype=np.float32)
+    out = np.empty((n, h, w, 3), dtype=np.float32)
     for i in range(n):
         bgr = cv2.cvtColor(src[i], cv_code).astype(np.float32)
-        out[i] = 0.114 * bgr[..., 0] + 0.587 * bgr[..., 1] + 0.299 * bgr[..., 2]
+        # Convert BGR -> RGB
+        out[i, ..., 0] = bgr[..., 2]
+        out[i, ..., 1] = bgr[..., 1]
+        out[i, ..., 2] = bgr[..., 0]
     return out
+
+
+def demosaic_bayer_to_luminance(raw_frames: np.ndarray, color_id: int) -> np.ndarray:
+    """Demosaic raw 8-bit or 16-bit Bayer CFA frames (N, H, W) to float32 luminance."""
+    rgb = demosaic_bayer_to_rgb(raw_frames, color_id)
+    return 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
 
 
 def read_ser_header(path: str | Path) -> SerHeader:

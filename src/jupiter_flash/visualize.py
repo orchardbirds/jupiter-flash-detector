@@ -461,10 +461,13 @@ def save_diagnostic_plots(result: ScanResult, out_dir: str | Path) -> list[Path]
                 p = c.physics
                 lat_s = f"{p.planetographic_lat_deg:+.1f}°" if p.planetographic_lat_deg is not None else "N/A"
                 lon_s = f"CM{p.cm_offset_lon_deg:+.1f}°" if p.cm_offset_lon_deg is not None else "N/A"
+                chrom_s = ""
+                if c.chromatic is not None and c.chromatic.blackbody_temp_k is not None:
+                    chrom_s = f" | T_eff≈{c.chromatic.blackbody_temp_k:.0f}K"
                 meta += (
                     f"\nEst. Physics: m_V≈{p.peak_apparent_mag:.1f} | "
                     f"E_kin≈{p.kinetic_energy_kt_tnt:.1f} kt TNT ({p.optical_energy_gj:.0f} GJ opt) | "
-                    f"D≈{p.impactor_diameter_m:.1f} m | Lat={lat_s}, {lon_s}"
+                    f"D≈{p.impactor_diameter_m:.1f} m | Lat={lat_s}, {lon_s}{chrom_s}"
                 )
             elif not c.is_bolide:
                 wrapped_reasons = textwrap.fill(

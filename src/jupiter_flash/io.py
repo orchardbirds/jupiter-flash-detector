@@ -21,6 +21,7 @@ from jupiter_flash.ser import (
     SER_HEADER_SIZE,
     SerHeader,
     demosaic_bayer_to_luminance,
+    demosaic_bayer_to_rgb,
     read_ser_header,
     ticks_to_datetime,
 )
@@ -37,6 +38,7 @@ class VideoMetadata:
     num_frames: int
     fps: float
     pixel_depth: int
+    is_color: bool = False
     start_time_utc: Optional[datetime] = None
     end_time_utc: Optional[datetime] = None
     observer: str = ""
@@ -52,6 +54,10 @@ class VideoStream:
     def read_chunk(self, start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
         """Read frames [start, end) as float32 luminance (M, H, W) and timestamps_sec (M,)."""
         raise NotImplementedError
+
+    def read_chunk_rgb(self, start: int, end: int) -> Optional[np.ndarray]:
+        """Read frames [start, end) as float32 RGB (M, H, W, 3) if source is color, else None."""
+        return None
 
     def sample_frames(self, count: int = 120) -> np.ndarray:
         """Read up to `count` evenly spaced raw frames across the video."""
@@ -156,6 +162,7 @@ class SerStream(VideoStream):
             num_frames=self.header.frame_count,
             fps=fps,
             pixel_depth=self.header.pixel_depth,
+            is_color=(self.header.num_planes == 3 or self.header.color_id in BAYER_IDS),
             start_time_utc=start_utc,
             end_time_utc=end_utc,
             observer=self.header.observer,
@@ -193,6 +200,28 @@ class SerStream(VideoStream):
 
         return frames, self._timestamps_sec[start:end].copy()
 
+    def read_chunk_rgb(self, start: int, end: int) -> Optional[np.ndarray]:
+        if not self.metadata.is_color:
+            return None
+        start = max(0, start)
+        end = min(self.header.frame_count, end)
+        count = end - start
+        if count <= 0:
+            return np.empty((0, self.header.height, self.header.width, 3), dtype=np.float32)
+
+        offset = SER_HEADER_SIZE + start * self.header.frame_bytes
+        self._file.seek(offset)
+        samples = count * self.header.height * self.header.width * self.header.num_planes
+        raw = np.fromfile(self._file, dtype=self._dtype, count=samples)
+
+        if self.header.num_planes == 3:
+            rgb = raw.reshape((count, self.header.height, self.header.width, 3)).astype(np.float32)
+            if self.header.color_id == COLOR_BGR:
+                rgb = rgb[..., ::-1].copy()
+            return rgb
+        reshaped = raw.reshape((count, self.header.height, self.header.width))
+        return demosaic_bayer_to_rgb(reshaped, self.header.color_id)
+
     def close(self) -> None:
         if not self._file.closed:
             self._file.close()
@@ -221,6 +250,16 @@ class CvVideoStream(VideoStream):
         duration_sec = max(num_frames - 1, 0) / fps if fps > 0 else 0.0
         start_utc = mtime_utc - timedelta(seconds=duration_sec)
 
+        # Probe first frame to see if container carries genuine RGB color channels
+        is_color = False
+        ok_probe, probe_frame = self._cap.read()
+        if ok_probe and probe_frame is not None and probe_frame.ndim == 3 and probe_frame.shape[2] == 3:
+            # Check that R, G, B aren't identical grayscale duplicates
+            diff_rg = float(np.mean(np.abs(probe_frame[..., 2].astype(np.float32) - probe_frame[..., 1].astype(np.float32))))
+            diff_bg = float(np.mean(np.abs(probe_frame[..., 0].astype(np.float32) - probe_frame[..., 1].astype(np.float32))))
+            is_color = (diff_rg > 0.5) or (diff_bg > 0.5)
+        self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+
         self.metadata = VideoMetadata(
             path=self.path,
             format=self.path.suffix.lstrip(".").lower() or "avi",
@@ -229,6 +268,7 @@ class CvVideoStream(VideoStream):
             num_frames=num_frames,
             fps=fps,
             pixel_depth=8,
+            is_color=is_color,
             start_time_utc=start_utc,
             end_time_utc=mtime_utc,
         )
@@ -287,6 +327,47 @@ class CvVideoStream(VideoStream):
         frames = np.stack(buf, axis=0)
         ts = (np.arange(len(buf), dtype=np.float64) + start) / self.metadata.fps
         return frames, ts
+
+    def read_chunk_rgb(self, start: int, end: int) -> Optional[np.ndarray]:
+        if not self.metadata.is_color:
+            return None
+        start = max(0, start)
+        end = min(self.metadata.num_frames, end) if self.metadata.num_frames > 0 else end
+        count = max(0, end - start)
+        if count == 0:
+            return np.empty((0, self.metadata.height, self.metadata.width, 3), dtype=np.float32)
+
+        def _decode_seq(from_idx: int, n_read: int) -> list[np.ndarray]:
+            out: list[np.ndarray] = []
+            for _ in range(n_read):
+                ok, frame = self._cap.read()
+                if not ok or frame is None:
+                    break
+                if frame.ndim == 3:
+                    out.append(frame[..., ::-1].astype(np.float32))  # BGR -> RGB
+                else:
+                    g = frame.astype(np.float32)
+                    out.append(np.repeat(g[..., None], 3, axis=-1))
+            return out
+
+        self._cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+        buf = _decode_seq(start, count)
+        if not buf and start < self.metadata.num_frames:
+            self._cap.release()
+            self._cap = cv2.VideoCapture(str(self.path))
+            for idx in range(start + count):
+                ok, frame = self._cap.read()
+                if not ok or frame is None:
+                    break
+                if idx >= start:
+                    if frame.ndim == 3:
+                        buf.append(frame[..., ::-1].astype(np.float32))
+                    else:
+                        g = frame.astype(np.float32)
+                        buf.append(np.repeat(g[..., None], 3, axis=-1))
+        if not buf:
+            return np.empty((0, self.metadata.height, self.metadata.width, 3), dtype=np.float32)
+        return np.stack(buf, axis=0)
 
     def close(self) -> None:
         self._cap.release()

@@ -35,10 +35,14 @@ from jupiter_flash.accel import (
     shift_frames_batch,
     vectorized_planet_centroids,
 )
+from jupiter_flash.chromatic import ChromaticAnalysis, analyze_candidate_chromaticity
+from jupiter_flash.dewarping import dewarp_frames_to_reference
 from jupiter_flash.io import VideoStream, open_video
 from jupiter_flash.physics import (
     BolidePhysics,
+    CaptureSensitivity,
     estimate_bolide_physics,
+    estimate_capture_sensitivity,
     estimate_jupiter_limb_radii,
 )
 from jupiter_flash.ser import SerVideo
@@ -76,6 +80,12 @@ class DetectorConfig:
     chunk_frames: int = 900
     overlap_frames: int = 60
     backend: str = "auto"  # "auto" | "mlx" | "cpu"
+    # Novel v0.6 features: chromatic RGB verification, self-calibrating limits, seeing de-warping
+    enable_chromatic: bool = True
+    enable_sensitivity: bool = True
+    enable_dewarp: bool = False
+    dewarp_max_px: float = 3.5
+    dewarp_smooth_sigma_px: float = 10.0
 
 
 @dataclass
@@ -102,6 +112,7 @@ class FlashCandidate:
     is_bolide: bool
     rejection_reasons: list[str]
     physics: Optional[BolidePhysics]
+    chromatic: Optional[ChromaticAnalysis]
     lightcurve_time_sec: list[float]
     lightcurve_adu: list[float]
     lightcurve_snr: list[float]
@@ -142,6 +153,8 @@ class ScanResult:
     max_mf_snr_map: np.ndarray  # (H, W) max 3D matched-filter SNR map
     disk_mask: np.ndarray  # (H, W) bool
     candidates: list[FlashCandidate]
+    sensitivity: Optional[CaptureSensitivity] = None
+    mean_dewarp_px: float = 0.0
     start_time_utc: Optional[datetime] = None
     end_time_utc: Optional[datetime] = None
     observer: str = ""
@@ -524,6 +537,8 @@ def _analyze_chunk(
     active_backend: str,
     sensor_defect_snr_map: np.ndarray,
     reference_template: Optional[np.ndarray] = None,
+    rgb_stream: Optional[VideoStream] = None,
+    compute_sensitivity: bool = False,
 ) -> tuple[
     list[FlashCandidate],
     np.ndarray,
@@ -533,8 +548,10 @@ def _analyze_chunk(
     tuple[float, float],
     int,
     int,
+    Optional[CaptureSensitivity],
+    float,
 ]:
-    """Run quality gate, alignment, rolling background, 3D matched filter, and classification."""
+    """Run quality gate, alignment, optional de-warp, rolling background, 3D filter, and classification."""
     raw_n, h, w = frames.shape
     orig_indices = np.arange(frame_offset, frame_offset + raw_n, dtype=int)
 
@@ -554,11 +571,35 @@ def _analyze_chunk(
     n_frames = len(frames)
     if n_frames < 5:
         empty = np.zeros((h, w), dtype=np.float32)
-        return [], empty, empty, empty, np.zeros((h, w), dtype=bool), (w / 2.0, h / 2.0), n_frames, dropped_count
+        return (
+            [],
+            empty,
+            empty,
+            empty,
+            np.zeros((h, w), dtype=bool),
+            (w / 2.0, h / 2.0),
+            n_frames,
+            dropped_count,
+            None,
+            0.0,
+        )
 
-    aligned, shifts_xy, _ = align_planet_frames(
+    aligned, shifts_xy, ref_template = align_planet_frames(
         frames, reference_template=reference_template, backend=active_backend
     )
+
+    mean_dewarp_px = 0.0
+    if cfg.enable_dewarp:
+        pre_med = median_axis0(aligned, backend=active_backend)
+        pre_mask = binary_fill_holes(pre_med > (0.08 * float(np.percentile(pre_med, 99.5))))
+        aligned, mean_dewarp_px = dewarp_frames_to_reference(
+            aligned,
+            pre_med,
+            disk_mask=pre_mask,
+            max_warp_px=cfg.dewarp_max_px,
+            flow_smooth_sigma_px=cfg.dewarp_smooth_sigma_px,
+        )
+
     residual_cube, chunk_median = compute_background_residuals(
         aligned,
         fps=fps,
@@ -764,6 +805,36 @@ def _analyze_chunk(
             r_pol=r_pol_px,
         )
 
+        # Feature 1: Chromatic RGB verification & blackbody temperature (for color streams)
+        chromatic: Optional[ChromaticAnalysis] = None
+        if (
+            cfg.enable_chromatic
+            and rgb_stream is not None
+            and rgb_stream.metadata.is_color
+            and (len(reasons) == 0 or idx <= 12)
+        ):
+            orig_lo = int(orig_indices[blink_lo])
+            orig_hi = int(orig_indices[blink_hi - 1]) + 1
+            raw_rgb_span = rgb_stream.read_chunk_rgb(orig_lo, orig_hi)
+            if raw_rgb_span is not None and len(raw_rgb_span) > 0:
+                # Map valid blink frames back into the contiguous raw_rgb_span
+                rel_pick = [int(orig_indices[k]) - orig_lo for k in range(blink_lo, blink_hi)]
+                if all(0 <= r_i < len(raw_rgb_span) for r_i in rel_pick):
+                    rgb_win = raw_rgb_span[rel_pick]
+                    chromatic = analyze_candidate_chromaticity(
+                        rgb_win,
+                        shifts_xy[blink_lo:blink_hi],
+                        peak_local_idx=peak_t - blink_lo,
+                        px=int(px),
+                        py=int(py),
+                        disk_mask=disk_mask,
+                        aperture_radius_px=cfg.aperture_radius_px,
+                    )
+                    if chromatic is not None and not chromatic.is_achromatic_broadband:
+                        reasons.append(
+                            f"single_channel_color_artifact (ch={chromatic.channels_active}/3, max_frac={chromatic.max_channel_fraction:.2f})"
+                        )
+
         candidates.append(
             FlashCandidate(
                 candidate_id=idx,
@@ -788,6 +859,7 @@ def _analyze_chunk(
                 is_bolide=(len(reasons) == 0),
                 rejection_reasons=reasons,
                 physics=physics,
+                chromatic=chromatic,
                 lightcurve_time_sec=[float(t) for t in timestamps_sec],
                 lightcurve_adu=[float(v) for v in lc_adu],
                 lightcurve_snr=[float(v) for v in lc_snr],
@@ -799,6 +871,24 @@ def _analyze_chunk(
             )
         )
 
+    # Feature 2: Fast empirical per-capture sensitivity limit directly on this chunk's real noise
+    sensitivity: Optional[CaptureSensitivity] = None
+    if compute_sensitivity and cfg.enable_sensitivity:
+        sensitivity = estimate_capture_sensitivity(
+            residual_cube,
+            sigma_mf,
+            chunk_median,
+            limb_dist_map,
+            fps=fps,
+            jupiter_total_flux_adu=jupiter_total_flux_adu,
+            min_confirmed_snr=cfg.min_confirmed_snr,
+            min_aperture_snr=cfg.min_aperture_snr,
+            psf_match_sigma_px=cfg.psf_match_sigma_px,
+            temporal_match_sigma_frames=cfg.temporal_match_sigma_frames,
+            aperture_radius_px=cfg.aperture_radius_px,
+            min_limb_distance_px=max(cfg.min_limb_distance_px + 1.0, 6.0),
+        )
+
     return (
         candidates,
         chunk_median,
@@ -808,6 +898,8 @@ def _analyze_chunk(
         (float(p_cx), float(p_cy)),
         n_frames,
         dropped_count,
+        sensitivity,
+        mean_dewarp_px,
     )
 
 
@@ -857,11 +949,13 @@ def scan_video(video: SerVideo, config: Optional[DetectorConfig] = None) -> Scan
     planet_center = (frames.shape[2] / 2.0, frames.shape[1] / 2.0)
     num_chunks = 0
     total_dropped = 0
+    capture_sensitivity: Optional[CaptureSensitivity] = None
+    dewarp_vals: list[float] = []
 
     start = 0
     while start < total:
         end = min(total, start + cfg.chunk_frames)
-        cands, c_med, c_diff, c_snr, c_mask, p_center, _, dropped = _analyze_chunk(
+        cands, c_med, c_diff, c_snr, c_mask, p_center, _, dropped, c_sens, c_warp = _analyze_chunk(
             frames[start:end],
             ts[start:end],
             frame_offset=start,
@@ -870,8 +964,13 @@ def scan_video(video: SerVideo, config: Optional[DetectorConfig] = None) -> Scan
             active_backend=active_backend,
             sensor_defect_snr_map=sensor_defect_snr_map,
             reference_template=global_median,
+            compute_sensitivity=(num_chunks == 0),
         )
         all_candidates.extend(cands)
+        if c_sens is not None:
+            capture_sensitivity = c_sens
+        if c_warp > 0.0:
+            dewarp_vals.append(c_warp)
         # Avoid double-counting dropped frames in overlap region
         if num_chunks == 0:
             total_dropped += dropped
@@ -913,6 +1012,8 @@ def scan_video(video: SerVideo, config: Optional[DetectorConfig] = None) -> Scan
         max_mf_snr_map=global_max_snr,
         disk_mask=global_disk_mask,
         candidates=deduped,
+        sensitivity=capture_sensitivity,
+        mean_dewarp_px=round(float(np.mean(dewarp_vals)), 3) if dewarp_vals else 0.0,
         start_time_utc=video.start_time_utc,
         end_time_utc=end_utc,
         observer=video.header.observer,
@@ -949,6 +1050,8 @@ def scan_video_stream(
     num_chunks = 0
     frames_seen = 0
     total_dropped = 0
+    capture_sensitivity: Optional[CaptureSensitivity] = None
+    dewarp_vals: list[float] = []
 
     for start, end, chunk_frames, chunk_ts in stream.iter_chunks(
         chunk_frames=cfg.chunk_frames,
@@ -958,7 +1061,7 @@ def scan_video_stream(
         if len(chunk_frames) == 0:
             break
         frames_seen = max(frames_seen, end)
-        cands, c_med, c_diff, c_snr, c_mask, p_center, _, dropped = _analyze_chunk(
+        cands, c_med, c_diff, c_snr, c_mask, p_center, _, dropped, c_sens, c_warp = _analyze_chunk(
             chunk_frames,
             chunk_ts,
             frame_offset=start,
@@ -967,8 +1070,14 @@ def scan_video_stream(
             active_backend=active_backend,
             sensor_defect_snr_map=sensor_defect_snr_map,
             reference_template=global_median,
+            rgb_stream=stream,
+            compute_sensitivity=(num_chunks == 0),
         )
         all_candidates.extend(cands)
+        if c_sens is not None:
+            capture_sensitivity = c_sens
+        if c_warp > 0.0:
+            dewarp_vals.append(c_warp)
         if num_chunks == 0:
             total_dropped += dropped
         else:
@@ -1002,6 +1111,8 @@ def scan_video_stream(
         max_mf_snr_map=global_max_snr,
         disk_mask=global_disk_mask,
         candidates=deduped,
+        sensitivity=capture_sensitivity,
+        mean_dewarp_px=round(float(np.mean(dewarp_vals)), 3) if dewarp_vals else 0.0,
         start_time_utc=stream.metadata.start_time_utc,
         end_time_utc=stream.metadata.end_time_utc,
         observer=stream.metadata.observer,

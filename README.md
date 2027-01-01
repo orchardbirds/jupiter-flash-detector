@@ -10,7 +10,7 @@ A fast, native-Python planetary impact-flash detector for **`.ser`** and **`.avi
   <img src="docs/assets/jupiter_2010_impact_demo.gif" alt="Live detection of the June 3, 2010 Jupiter bolide impact" width="100%" />
 </p>
 
-> **Real-Data Validation (June 3, 2010 Jupiter Superbolide):** Running `jupiter-flash scan` blindly on Christopher Go's archival June 3, 2010 capture ([Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Jupiterimpact_chrisgo.theora.ogv), CC BY-SA) automatically aligned the disk, detected the `0.73 s` fireball (`10.4σ` aperture SNR, `0.5 px` drift), and estimated **|Lat| ≈ 15.1°** (within **1.0°** of the published `16.1° S` in Hueso et al. 2010, *ApJL* 721, L129), **$m_V \approx +7.0$**, **$E_{\text{kin}} \approx 49\text{ kt TNT}$**, and **$D \approx 6\text{ m}$**.
+> **Real-Data Validation (June 3, 2010 Jupiter Superbolide):** Running `jupiter-flash scan --dewarp` blindly on Christopher Go's archival June 3, 2010 capture ([Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Jupiterimpact_chrisgo.theora.ogv), CC BY-SA) removed `0.47 px` of atmospheric seeing warp, confirmed **1/1 bolide with 0 false positives** (`0.73 s`, `10.4σ` aperture SNR), self-calibrated the capture's 50% detection limit to **$m_V = 8.7$ ($D_{\min} = 3.7\text{ m}$)**, and estimated **|Lat| ≈ 15.1°** (within **1.0°** of the published `16.1° S` in Hueso et al. 2010, *ApJL* 721, L129), **$m_V \approx +7.1$**, **$E_{\text{kin}} \approx 49\text{ kt TNT}$**, and **$D \approx 6.0\text{ m}$**.
 
 ## Key Features
 1. **Multi-format, constant-memory streaming (`.ser`, `.avi`, `.mp4`, `.mov`):**
@@ -22,14 +22,16 @@ A fast, native-Python planetary impact-flash detector for **`.ser`** and **`.avi
    - Exports side-by-side **animated blink GIFs** (`Aligned Jupiter | Residual Flash`) for 2-second human verification.
    - Writes **DeTeCt/PVOL-compatible logs** (`pvol_monitoring_log.csv` + `pvol_monitoring_log.txt`) recording exact UTC intervals and total net monitored time—including null-detection captures needed for outer Solar System impact-rate statistics.
    - Builds a standalone dark-mode **`index.html` Night Summary Report** embedding all maps and blink GIFs.
-3. **Bolide physics & Jupiter coordinates (`physics.py`):**
-   - Calibrates flash aperture photometry against Jupiter's integrated disk flux ($V \approx -2.7$ at 4.2 AU) following Hueso et al. (2013, 2018) and Brown et al. (2002) luminous efficiency scaling.
-   - Automatically estimates **peak apparent magnitude ($m_V$)**, **optical luminous energy (GJ)**, **kinetic impact energy (kt TNT)**, **impactor diameter (m)**, and **Jupiter planetographic latitude & Central Meridian offset longitude**.
-4. **Hardened against real-telescope artifacts & Jupiter rotation:**
+3. **Bolide physics, chromatic RGB temperature & per-capture sensitivity limits (`physics.py`, `chromatic.py`):**
+   - **Bolide physics & coordinates:** Calibrates integrated flash flux against Jupiter's disk flux ($V \approx -2.7$) to estimate peak apparent magnitude ($m_V$), optical energy (GJ), kinetic impact energy (kt TNT), impactor diameter (m), and planetographic latitude / Central Meridian offset longitude.
+   - **Chromatic R/G/B Bayer verification & blackbody temperature ($T_{\text{eff}}$):** Measures differential photometry independently across R, G, and B channels on color Bayer `.ser`/`.avi` captures, rejecting single-channel sensor artifacts and fitting the fireball's Planck blackbody temperature in Kelvin calibrated against Jupiter's disk colors.
+   - **Per-capture self-calibrating detection limits:** Injects canonical PSF bolide templates directly into each capture's real residual noise cube (<0.1 s) to compute the exact **50% and 90% detection limits ($m_{V,50\%}$, $E_{\min}$, $D_{\min}$)** — logged automatically into `pvol_monitoring_log.csv` even for null-detection nights.
+4. **Hardened against real-telescope artifacts, Jupiter rotation & turbulent seeing (`dewarping.py`):**
+   - **Non-rigid atmospheric seeing de-warping (`--dewarp`):** Regularized smooth Farnebäck optical-flow de-warping cancels turbulent seeing ripples along belts and the limb (cutting turbulent disk RMS by >40%) while mathematically preserving compact ~2 px bolide flashes.
    - **Bad-frame quality gate:** drops cloud blackouts, blank frames, and seeing blowouts (via 2×2-binned Tenengrad sharpness).
    - **Tight-ROI sky background & shifted-edge masking:** handles captures where Jupiter fills 85%+ of the ROI.
    - **Rolling temporal background (`--bg-mode rolling`):** tracks Jupiter's axial rotation and alt-az mount field rotation without self-subtracting real bolides.
-   - **Multi-stage false-positive rejection:** pre-alignment sensor-plane hot-pixel detection, single-frame PSF width check (cosmic rays), continuous peak-tracking **centroid drift filter** (satellites/transits), **seeing-warp dipole filter** (rejects shifted-edge +/- dipoles while keeping monopole flashes), and disk-limb margin check.
+   - **Multi-stage false-positive rejection:** pre-alignment sensor-plane hot-pixel detection, single-frame PSF width check (cosmic rays), continuous peak-tracking **centroid drift filter** (satellites/transits), **seeing-warp dipole filter**, chromatic RGB broadband check, and disk-limb margin check.
 5. **Apple Silicon MLX Metal GPU acceleration & sensitivity calibration:**
    - Accelerates batched FFT registration, Catmull-Rom image shifting, temporal medians (`mx.partition`), and 3D separable Gaussian filtering on Metal GPUs (`--backend auto|mlx|cpu`), with automatic CPU fallback.
    - Built-in `jupiter-flash calibrate` command runs synthetic injection-recovery trials to measure detection completeness vs. flash contrast & impactor size.
@@ -78,7 +80,7 @@ uv run jupiter-flash calibrate --out-dir results/calibration
 # 6. Benchmark CPU vs. Apple Silicon MLX Metal GPU on your Mac
 uv run jupiter-flash benchmark --frames 1500
 
-# 7. Run the full 15-test suite
+# 7. Run the full 18-test suite
 uv run pytest -v
 ```
 

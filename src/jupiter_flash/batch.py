@@ -39,6 +39,10 @@ class BatchFileEntry:
     observer: str
     instrument: str
     telescope: str
+    mag_limit_50: Optional[float]
+    min_diameter_m_50: Optional[float]
+    min_energy_kt_50: Optional[float]
+    mean_dewarp_px: float
     confirmed_candidates: list[dict]
     differential_map_rel: str
     candidates_report_rel: str
@@ -98,6 +102,10 @@ def _write_pvol_csv(entries: list[BatchFileEntry], csv_path: Path) -> None:
         "fps",
         "confirmed_bolides",
         "rejected_candidates",
+        "mag_limit_50",
+        "min_energy_kt_50",
+        "min_diameter_m_50",
+        "mean_dewarp_px",
         "observer",
         "instrument",
         "telescope",
@@ -121,6 +129,10 @@ def _write_pvol_csv(entries: list[BatchFileEntry], csv_path: Path) -> None:
                     "fps": f"{e.fps:.2f}",
                     "confirmed_bolides": e.confirmed_count,
                     "rejected_candidates": e.rejected_count,
+                    "mag_limit_50": f"{e.mag_limit_50:.2f}" if e.mag_limit_50 is not None else "",
+                    "min_energy_kt_50": f"{e.min_energy_kt_50:.2f}" if e.min_energy_kt_50 is not None else "",
+                    "min_diameter_m_50": f"{e.min_diameter_m_50:.2f}" if e.min_diameter_m_50 is not None else "",
+                    "mean_dewarp_px": f"{e.mean_dewarp_px:.2f}",
                     "observer": e.observer,
                     "instrument": e.instrument,
                     "telescope": e.telescope,
@@ -150,9 +162,15 @@ def _write_pvol_txt(summary: BatchSummary, txt_path: Path) -> None:
     ]
     for e in summary.entries:
         status = f"{e.confirmed_count} BOLIDE CANDIDATE(S)" if e.confirmed_count > 0 else "No impact detected"
+        limit_str = (
+            f" | 50% limit: m_V={e.mag_limit_50:.1f} (D_min={e.min_diameter_m_50:.1f}m)"
+            if e.mag_limit_50 is not None and e.min_diameter_m_50 is not None
+            else ""
+        )
         lines.append(
             f"* {e.relative_path} | UTC {e.utc_start or 'N/A'} -> {e.utc_end or 'N/A'} | "
-            f"monitored={e.monitored_sec:.1f}s ({e.frames_analyzed}/{e.frames_total}f @ {e.fps:.1f}fps) | {status}"
+            f"monitored={e.monitored_sec:.1f}s ({e.frames_analyzed}/{e.frames_total}f @ {e.fps:.1f}fps)"
+            f"{limit_str} | {status}"
         )
         for c in e.confirmed_candidates:
             peak_utc_str = ""
@@ -170,6 +188,12 @@ def _write_pvol_txt(summary: BatchSummary, txt_path: Path) -> None:
                     f"E_kin≈{phys['kinetic_energy_kt_tnt']:.1f} kt TNT | "
                     f"D≈{phys['impactor_diameter_m']:.1f}m | "
                     f"Lat={phys['planetographic_lat_deg']:+.1f}°, CM{phys['cm_offset_lon_deg']:+.1f}°"
+                )
+            chrom = c.get("chromatic") or {}
+            if chrom.get("blackbody_temp_k") is not None:
+                phys_str += (
+                    f" | T_eff≈{chrom['blackbody_temp_k']:.0f}K "
+                    f"(RGB SNR {chrom['snr_r']:.1f}/{chrom['snr_g']:.1f}/{chrom['snr_b']:.1f}σ)"
                 )
             lines.append(
                 f"    -> Candidate #{c['candidate_id']}: t={c['peak_time_sec']:.2f}s "
@@ -207,6 +231,13 @@ def _write_html_report(summary: BatchSummary, html_path: Path) -> None:
             )
             phys = c.get("physics") or {}
             phys_line = ""
+            chrom = c.get("chromatic") or {}
+            chrom_line = ""
+            if chrom.get("blackbody_temp_k") is not None:
+                chrom_line = (
+                    f" &middot; Blackbody T<sub>eff</sub> &approx; {chrom['blackbody_temp_k']:.0f} K "
+                    f"(RGB SNR {chrom['snr_r']:.1f}/{chrom['snr_g']:.1f}/{chrom['snr_b']:.1f}&sigma;)"
+                )
             if phys.get("peak_apparent_mag") is not None:
                 phys_line = (
                     f"<br/><span style='color:#9dd9ff'>"
@@ -215,7 +246,7 @@ def _write_html_report(summary: BatchSummary, html_path: Path) -> None:
                     f"({phys['optical_energy_gj']:.0f} GJ optical) | "
                     f"Diameter &approx; {phys['impactor_diameter_m']:.1f} m | "
                     f"Jupiter Lat {phys['planetographic_lat_deg']:+.1f}&deg;, "
-                    f"CM{phys['cm_offset_lon_deg']:+.1f}&deg;</span>"
+                    f"CM{phys['cm_offset_lon_deg']:+.1f}&deg;{chrom_line}</span>"
                 )
             gif_blocks.append(
                 f"""
@@ -245,6 +276,12 @@ def _write_html_report(summary: BatchSummary, html_path: Path) -> None:
             else ""
         )
 
+        limit_badge = (
+            f" &middot; 50% limit: <strong>m<sub>V</sub>={e.mag_limit_50:.1f}</strong> "
+            f"(D<sub>min</sub>={e.min_diameter_m_50:.1f} m)"
+            if e.mag_limit_50 is not None and e.min_diameter_m_50 is not None
+            else ""
+        )
         cards_html.append(
             f"""
             <section class="file-card">
@@ -254,7 +291,7 @@ def _write_html_report(summary: BatchSummary, html_path: Path) -> None:
                   <p class="sub">
                     UTC: {html.escape(e.utc_start or 'N/A')} &rarr; {html.escape(e.utc_end or 'N/A')} &middot;
                     Monitored: <strong>{e.monitored_sec:.1f}s</strong> ({e.frames_analyzed}/{e.frames_total} frames, {e.frames_dropped_quality} dropped) &middot;
-                    {e.fps:.1f} fps &middot; backend: {html.escape(e.backend)}{cand_report_link}
+                    {e.fps:.1f} fps &middot; backend: {html.escape(e.backend)}{limit_badge}{cand_report_link}
                   </p>
                 </div>
                 <span class="badge {badge_cls}">{badge_text}</span>
@@ -399,6 +436,8 @@ def scan_directory(
                     "fps": result.fps,
                     "backend": result.backend_used,
                     "background_mode": result.background_mode,
+                    "mean_dewarp_px": result.mean_dewarp_px,
+                    "sensitivity": asdict(result.sensitivity) if result.sensitivity else None,
                     "elapsed_sec": round(dt, 3),
                     "confirmed_count": len(result.confirmed_bolides),
                     "rejected_count": len(result.rejected_candidates),
@@ -439,6 +478,10 @@ def scan_directory(
             observer=result.observer,
             instrument=result.instrument,
             telescope=result.telescope,
+            mag_limit_50=result.sensitivity.mag_limit_50 if result.sensitivity else None,
+            min_diameter_m_50=result.sensitivity.min_impactor_diameter_m_50 if result.sensitivity else None,
+            min_energy_kt_50=result.sensitivity.min_kinetic_energy_kt_50 if result.sensitivity else None,
+            mean_dewarp_px=result.mean_dewarp_px,
             confirmed_candidates=[c.to_summary_dict() for c in result.confirmed_bolides],
             differential_map_rel=diff_rel,
             candidates_report_rel=cand_rel,

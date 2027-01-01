@@ -20,9 +20,11 @@ import json
 from pathlib import Path
 from typing import Optional
 
+import cv2
 import numpy as np
 from scipy.ndimage import gaussian_filter, shift
 
+from jupiter_flash.chromatic import JUPITER_REF_TEMP_K, _planck_rgb_ratios
 from jupiter_flash.io import write_avi
 from jupiter_flash.ser import COLOR_BAYER_RGGB, COLOR_MONO, write_ser
 
@@ -111,12 +113,16 @@ def _bolide_lightcurve(
     return float(val / peak) if peak > 0 else 0.0
 
 
-def _apply_bayer_rggb_mosaic(frames: np.ndarray) -> np.ndarray:
-    """Simulate a raw ZWO/ASI one-shot-color Bayer RGGB sensor mosaic with channel gains."""
-    out = frames.copy()
-    # Slight realistic color channel response differences (R=1.08, G=1.00, B=0.88)
-    out[:, 0::2, 0::2] *= 1.08  # R
-    out[:, 1::2, 1::2] *= 0.88  # B
+def _apply_bayer_rggb_mosaic(
+    frames_r: np.ndarray, frames_g: np.ndarray, frames_b: np.ndarray
+) -> np.ndarray:
+    """Interleave R, G, B channels into a raw Bayer RGGB CFA mosaic."""
+    n, h, w = frames_g.shape
+    out = np.empty((n, h, w), dtype=np.float32)
+    out[:, 0::2, 0::2] = frames_r[:, 0::2, 0::2]  # R
+    out[:, 0::2, 1::2] = frames_g[:, 0::2, 1::2]  # G1
+    out[:, 1::2, 0::2] = frames_g[:, 1::2, 0::2]  # G2
+    out[:, 1::2, 1::2] = frames_b[:, 1::2, 1::2]  # B
     return np.clip(out, 0.0, 65535.0)
 
 
@@ -132,7 +138,9 @@ def generate_synthetic_jupiter(
     inject_bolides: bool = True,
     inject_cloud_dropout: bool = False,
     inject_satellite_transit: bool = False,
+    inject_seeing_warp: bool = False,
     bayer_rggb: bool = False,
+    bolide_temp_k: float = 6800.0,
     start_time_utc: Optional[datetime] = None,
     save_manifest: bool = True,
 ) -> tuple[Path, list[InjectedEvent]]:
@@ -275,25 +283,36 @@ def generate_synthetic_jupiter(
     hot_x = int(round(cx + 15))
     hot_y = int(round(cy + 10))
 
+    # For physically realistic Bayer RGGB simulations, compute Planck R/G and B/G scales
+    # relative to Jupiter's 4650 K solar-reflected continuum so chromatic T_eff recovery is exact.
+    j_rg, j_bg = _planck_rgb_ratios(JUPITER_REF_TEMP_K)
+    b_rg, b_bg = _planck_rgb_ratios(bolide_temp_k)
+    bolide_rel_r = b_rg / j_rg
+    bolide_rel_b = b_bg / j_bg
+    grid_x_f32, grid_y_f32 = np.meshgrid(
+        np.arange(size, dtype=np.float32), np.arange(size, dtype=np.float32)
+    )
+
     bolide_events = [e for e in events if e.kind == "bolide"]
 
     for i in range(num_frames):
         if len(key_disks) == 1:
-            planet_scene = key_disks[0].copy()
+            planet_base = key_disks[0].copy()
         else:
             idx_hi = int(np.searchsorted(key_frames, i, side="right"))
             idx_hi = min(max(idx_hi, 1), len(key_frames) - 1)
             idx_lo = idx_hi - 1
             alpha = (i - key_frames[idx_lo]) / max(key_frames[idx_hi] - key_frames[idx_lo], 1e-6)
-            planet_scene = (1.0 - alpha) * key_disks[idx_lo] + alpha * key_disks[idx_hi]
+            planet_base = (1.0 - alpha) * key_disks[idx_lo] + alpha * key_disks[idx_hi]
 
+        bolide_layer = np.zeros_like(planet_base)
         if len(bolide_events) >= 1:
             b1 = bolide_events[0]
             if b1.start_frame <= i < b1.start_frame + b1.duration_frames + 10:
                 amp = b1.peak_adu * _bolide_lightcurve(i, b1.start_frame, rise_frames=2.5, decay_frames=8.5)
                 if amp > 5.0:
                     fx, fy = cx + b1.planet_dx, cy + b1.planet_dy
-                    planet_scene += amp * np.exp(-((xx - fx) ** 2 + (yy - fy) ** 2) / (2.0 * 0.9**2))
+                    bolide_layer += amp * np.exp(-((xx - fx) ** 2 + (yy - fy) ** 2) / (2.0 * 0.9**2))
 
         if len(bolide_events) >= 2:
             b2 = bolide_events[1]
@@ -301,24 +320,57 @@ def generate_synthetic_jupiter(
                 amp = b2.peak_adu * _bolide_lightcurve(i, b2.start_frame, rise_frames=2.0, decay_frames=5.5)
                 if amp > 5.0:
                     fx, fy = cx + b2.planet_dx, cy + b2.planet_dy
-                    planet_scene += amp * np.exp(-((xx - fx) ** 2 + (yy - fy) ** 2) / (2.0 * 1.0**2))
+                    bolide_layer += amp * np.exp(-((xx - fx) ** 2 + (yy - fy) ** 2) / (2.0 * 1.0**2))
 
+        extra_layer = np.zeros_like(planet_base)
         if ls_event.start_frame <= i < ls_event.start_frame + ls_event.duration_frames:
             fx, fy = cx + ls_event.planet_dx, cy + ls_event.planet_dy
-            planet_scene += ls_event.peak_adu * np.exp(-((xx - fx) ** 2 + (yy - fy) ** 2) / (2.0 * 1.1**2))
+            extra_layer += ls_event.peak_adu * np.exp(-((xx - fx) ** 2 + (yy - fy) ** 2) / (2.0 * 1.1**2))
 
-        # Optional fast-moving satellite transit sweeping across Jupiter's disk (1.4 px/frame)
         if sat_event is not None and sat_event.start_frame <= i < sat_event.start_frame + sat_event.duration_frames:
             dt = i - sat_event.peak_frame
             sx_sat = cx + sat_event.planet_dx + 1.4 * dt
             sy_sat = cy + sat_event.planet_dy + 0.7 * dt
-            planet_scene += sat_event.peak_adu * np.exp(
+            extra_layer += sat_event.peak_adu * np.exp(
                 -((xx - sx_sat) ** 2 + (yy - sy_sat) ** 2) / (2.0 * 0.95**2)
             )
 
-        blurred = gaussian_filter(planet_scene * cloud_trans[i], sigma=float(seeing_sigma[i]))
-        shifted = shift(blurred, shift=(shift_y[i], shift_x[i]), order=3, mode="constant", cval=0.0)
-        frame = sky_bg + np.clip(shifted, 0.0, None)
+        planet_scene = planet_base + bolide_layer + extra_layer
+
+        # Optional non-rigid smooth wind-blown atmospheric seeing ripple (~0.9 px amplitude)
+        if inject_seeing_warp:
+            ph1 = 0.18 * i + 0.4 * np.sin(0.07 * i)
+            ph2 = 0.14 * i + 0.5 * np.cos(0.09 * i)
+            wx = (0.85 * np.sin(2.0 * np.pi * grid_y_f32 / 140.0 + ph1)).astype(np.float32)
+            wy = (0.95 * np.sin(2.0 * np.pi * grid_x_f32 / 140.0 + ph2)).astype(np.float32)
+            planet_scene = cv2.remap(
+                planet_scene.astype(np.float32),
+                grid_x_f32 + wx,
+                grid_y_f32 + wy,
+                interpolation=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0.0,
+            ).astype(np.float64)
+
+        if bayer_rggb:
+            # Render physically distinct R, G, B channels (Jupiter ~4650K, bolide ~bolide_temp_k)
+            ch_scenes = [
+                (planet_base + extra_layer) * 1.08 + bolide_layer * (1.08 * bolide_rel_r),
+                (planet_base + extra_layer) * 1.00 + bolide_layer * 1.00,
+                (planet_base + extra_layer) * 0.88 + bolide_layer * (0.88 * bolide_rel_b),
+            ]
+            ch_out = []
+            for ch_s in ch_scenes:
+                b_s = gaussian_filter(ch_s * cloud_trans[i], sigma=float(seeing_sigma[i]))
+                sh_s = shift(b_s, shift=(shift_y[i], shift_x[i]), order=3, mode="constant", cval=0.0)
+                ch_out.append(sky_bg + np.clip(sh_s, 0.0, None))
+            frame = _apply_bayer_rggb_mosaic(
+                ch_out[0][None, :, :], ch_out[1][None, :, :], ch_out[2][None, :, :]
+            )[0].astype(np.float64)
+        else:
+            blurred = gaussian_filter(planet_scene * cloud_trans[i], sigma=float(seeing_sigma[i]))
+            shifted = shift(blurred, shift=(shift_y[i], shift_x[i]), order=3, mode="constant", cval=0.0)
+            frame = sky_bg + np.clip(shifted, 0.0, None)
 
         if i == cr_event.start_frame:
             cr_x = int(round(cx + cr_event.planet_dx + shift_x[i]))
@@ -339,8 +391,6 @@ def generate_synthetic_jupiter(
     if out_path.suffix.lower() == ".avi":
         out = write_avi(out_path, frames, fps=fps)
     else:
-        if bayer_rggb:
-            frames = _apply_bayer_rggb_mosaic(frames)
         out = write_ser(
             out_path,
             frames,

@@ -420,6 +420,7 @@ _INDEX_HTML = r"""<!doctype html>
         </div>
         <div class="check-row">
           <label><input type="checkbox" id="opt-qgate" checked /> Cloud / seeing quality gate</label>
+          <label><input type="checkbox" id="opt-dewarp" /> Non-rigid seeing de-warp</label>
           <label><input type="checkbox" id="opt-gif-all" /> Export blink GIFs for rejected artifacts</label>
         </div>
       </div>
@@ -451,6 +452,7 @@ _INDEX_HTML = r"""<!doctype html>
         bg_mode: $("opt-bg").value,
         min_snr: parseFloat($("opt-snr").value) || 6.0,
         enable_quality_gate: $("opt-qgate").checked,
+        enable_dewarp: $("opt-dewarp").checked,
         gif_all: $("opt-gif-all").checked,
       };
     }
@@ -525,8 +527,12 @@ _INDEX_HTML = r"""<!doctype html>
         const cands = (e.confirmed_candidates || []).map(c => {
           const gifRel = (e.blink_gifs_rel || {})[String(c.candidate_id)];
           const p = c.physics || {};
+          const ch = c.chromatic || {};
+          const chromTxt = ch.blackbody_temp_k != null
+            ? ` &middot; T<sub>eff</sub> &approx; ${Math.round(ch.blackbody_temp_k)} K (RGB ${ch.snr_r.toFixed(1)}/${ch.snr_g.toFixed(1)}/${ch.snr_b.toFixed(1)}&sigma;)`
+            : "";
           const physHtml = p.peak_apparent_mag != null
-            ? `<div class="phys">Est. Physics: m<sub>V</sub> &approx; ${p.peak_apparent_mag.toFixed(1)} &middot; E<sub>kin</sub> &approx; ${p.kinetic_energy_kt_tnt.toFixed(1)} kt TNT (${Math.round(p.optical_energy_gj)} GJ opt) &middot; Diameter &approx; ${p.impactor_diameter_m.toFixed(1)} m &middot; Jupiter Lat ${p.planetographic_lat_deg >= 0 ? "+" : ""}${p.planetographic_lat_deg.toFixed(1)}&deg;, CM${p.cm_offset_lon_deg >= 0 ? "+" : ""}${p.cm_offset_lon_deg.toFixed(1)}&deg;</div>`
+            ? `<div class="phys">Est. Physics: m<sub>V</sub> &approx; ${p.peak_apparent_mag.toFixed(1)} &middot; E<sub>kin</sub> &approx; ${p.kinetic_energy_kt_tnt.toFixed(1)} kt TNT (${Math.round(p.optical_energy_gj)} GJ opt) &middot; Diameter &approx; ${p.impactor_diameter_m.toFixed(1)} m &middot; Jupiter Lat ${p.planetographic_lat_deg >= 0 ? "+" : ""}${p.planetographic_lat_deg.toFixed(1)}&deg;, CM${p.cm_offset_lon_deg >= 0 ? "+" : ""}${p.cm_offset_lon_deg.toFixed(1)}&deg;${chromTxt}</div>`
             : "";
           return `
             <div class="cand-box">
@@ -538,13 +544,16 @@ _INDEX_HTML = r"""<!doctype html>
         }).join("");
         const diffImg = e.differential_map_rel ? `<img class="diff-img" src="${base}/${esc(e.differential_map_rel)}" alt="Differential Map" />` : "";
         const lcLink = e.candidates_report_rel ? ` &middot; <a href="${base}/${esc(e.candidates_report_rel)}" target="_blank" style="color:var(--accent)">Candidate Light Curves</a>` : "";
+        const limitTxt = e.mag_limit_50 != null
+          ? ` &middot; 50% limit: <strong>m<sub>V</sub>=${e.mag_limit_50.toFixed(1)}</strong> (D<sub>min</sub>=${e.min_diameter_m_50.toFixed(1)} m)`
+          : "";
         return `
           <div class="file-card">
             <div class="file-head">
               <div>
                 <h3>${esc(e.relative_path)}</h3>
                 <div style="font-size:12px; color:var(--muted); margin-top:3px;">
-                  UTC ${esc(e.utc_start || "N/A")} &middot; Monitored ${e.monitored_sec.toFixed(1)}s (${e.frames_analyzed}/${e.frames_total}f, ${e.frames_dropped_quality} dropped) &middot; ${e.fps.toFixed(1)} fps &middot; ${esc(e.backend)}${lcLink}
+                  UTC ${esc(e.utc_start || "N/A")} &middot; Monitored ${e.monitored_sec.toFixed(1)}s (${e.frames_analyzed}/${e.frames_total}f, ${e.frames_dropped_quality} dropped) &middot; ${e.fps.toFixed(1)} fps &middot; ${esc(e.backend)}${limitTxt}${lcLink}
                 </div>
               </div>
               ${badge}
@@ -566,6 +575,7 @@ _INDEX_HTML = r"""<!doctype html>
         bg_mode: opts.bg_mode,
         min_snr: String(opts.min_snr),
         enable_quality_gate: opts.enable_quality_gate ? "1" : "0",
+        enable_dewarp: opts.enable_dewarp ? "1" : "0",
         gif_all: opts.gif_all ? "1" : "0",
       });
       const res = await fetch(`/api/upload?${qs.toString()}`, { method: "POST", body: file });
@@ -620,6 +630,7 @@ def _config_from_params(params: dict[str, Any]) -> DetectorConfig:
         background_mode=str(params.get("bg_mode", "rolling")),
         min_confirmed_snr=float(params.get("min_snr", 6.0)),
         enable_quality_gate=bool(params.get("enable_quality_gate", True)),
+        enable_dewarp=bool(params.get("enable_dewarp", False)),
     )
 
 
@@ -777,6 +788,7 @@ def create_ui_server(
                     background_mode=qs.get("bg_mode", ["rolling"])[0],
                     min_confirmed_snr=float(qs.get("min_snr", ["6.0"])[0]),
                     enable_quality_gate=qs.get("enable_quality_gate", ["1"])[0] != "0",
+                    enable_dewarp=qs.get("enable_dewarp", ["0"])[0] == "1",
                 )
                 gif_all = qs.get("gif_all", ["0"])[0] == "1"
                 job_id = manager.start_path_job(dest, config=cfg, gif_all=gif_all)
